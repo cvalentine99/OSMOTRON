@@ -23,6 +23,7 @@ import {
 import type { BtsState } from '@osmoweb/vue3-components';
 import MiniSparkline from '@/components/MiniSparkline.vue';
 import ObsidianTopology from '@/components/ObsidianTopology.vue';
+import type { GsmReadinessResult } from '@/types/console';
 import {
     RX_GAIN_DEFAULT_DB,
     RX_GAIN_MAX_DB,
@@ -77,6 +78,7 @@ export interface BtsControlPanelProps {
     showKpis?: boolean;
     plmnLabel?: string;
     emergencyCallsAllowed?: boolean | null;
+    readiness?: GsmReadinessResult;
 }
 
 const props = withDefaults(defineProps<BtsControlPanelProps>(), {
@@ -106,6 +108,7 @@ const props = withDefaults(defineProps<BtsControlPanelProps>(), {
     showKpis: true,
     plmnLabel: '—',
     emergencyCallsAllowed: null,
+    readiness: undefined,
 });
 
 const emit = defineEmits<{
@@ -118,7 +121,18 @@ const emit = defineEmits<{
 
 const isDisabled = computed(() => {
     if (props.running) return props.disabled;
-    return props.disabled || props.initializing || !props.rfSafetyConfirmed;
+    if (props.readiness) return !props.readiness.ready;
+    return props.disabled || props.initializing || !props.workerReady || !props.deviceSelected || !props.rfSafetyConfirmed;
+});
+
+const primaryBlocker = computed<string | null>(() => {
+    if (props.running) return null;
+    if (props.readiness) return props.readiness.primaryBlocker;
+    if (props.initializing) return 'Blocked: GSM WASM TRX worker is still initializing';
+    if (!props.workerReady) return 'Blocked: GSM WASM worker is not ready';
+    if (!props.deviceSelected) return 'Select a Wavelet uSDR WebUSB device';
+    if (!props.rfSafetyConfirmed) return 'Confirm RF shielding or ≥30–60 dB inline attenuation';
+    return null;
 });
 
 const buttonLabel = computed(() => {
@@ -670,11 +684,13 @@ const handleSafetyChange = (event: Event) => {
                     </div>
 
                     <button
+                        data-testid="bts-toggle-btn"
                         type="button"
                         class="w-full inline-flex items-center justify-center gap-2 rounded-md px-4 py-2.5 text-xs font-bold uppercase tracking-wider"
                         :class="props.running ? 'runtime-button-danger' : 'runtime-button gold-glow'"
                         :disabled="isDisabled"
                         :aria-pressed="props.running"
+                        :aria-describedby="primaryBlocker ? 'bts-button-blocker-msg' : undefined"
                         @click="handleToggle"
                     >
                         <Square v-if="props.running" class="w-3.5 h-3.5 fill-current" />
@@ -683,11 +699,13 @@ const handleSafetyChange = (event: Event) => {
                     </button>
 
                     <div
-                        v-if="!props.running && !props.deviceSelected"
+                        v-if="primaryBlocker"
+                        id="bts-button-blocker-msg"
+                        data-testid="bts-button-blocker"
                         class="text-[10.5px] font-mono text-center"
-                        :style="{ color: MUTED }"
+                        :style="{ color: AMBER }"
                     >
-                        Select Wavelet uSDR &amp; confirm RF containment to arm TX
+                        {{ primaryBlocker }}
                     </div>
                 </section>
 

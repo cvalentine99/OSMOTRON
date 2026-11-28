@@ -41,6 +41,13 @@ export interface UsdrLiveSensors {
 export interface UsdrSpectrumWireFrame {
     channel: 'rx';
     source: 'usdr';
+    sourceKey?: 'usdr-passive';
+    bus?: string | null;
+    canonicalDeviceId?: string | null;
+    sessionId?: string | null;
+    frameSeq?: number;
+    amplitudeUnit?: 'dBFS';
+    calibrated?: false;
     centerFreqHz: number;
     sampleRateHz: number;
     fftSize: number;
@@ -52,9 +59,16 @@ export interface UsdrSpectrumWireFrame {
     dcOffsetDbfs: number;
     clipCount: number;
     timestampMs: number;
+    acquisitionTimestampMs?: number | null;
+    serverEmitTimestampMs?: number;
 }
 
 export interface UsdrStateResponse {
+    stateVersion: number;
+    safetyEpoch: number;
+    lastCommandId: string | null;
+    sessionId: string | null;
+    canonicalDeviceId: string | null;
     status: UsdrRxStatus;
     txCapable: false; // Strictly RX-only passive worker
     pid: number | null;
@@ -83,6 +97,8 @@ export interface UsdrStateResponse {
 }
 
 export interface UpdateUsdrConfigInput {
+    expectedVersion?: number;
+    commandId?: string;
     bus?: string;
     centerFreqHz?: number;
     sampleRateHz?: number;

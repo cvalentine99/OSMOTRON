@@ -139,25 +139,37 @@ html.dark,
   ::-webkit-scrollbar-thumb:hover {
     background: oklch(0.769 0.108 85.805 / 45%);
   }
+
+  :where(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid oklch(0.769 0.108 85.805 / 85%);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
 }
 
 @layer components {
-  /* Primary elevated container: 24px frosted glass + inner top highlight + gold hover rim */
+  /* Primary elevated instrument surface with crisp border and gold top accent */
   .glass-card {
     background: linear-gradient(
       135deg,
-      oklch(0.15 0.005 260 / 40%) 0%,
-      oklch(0.1 0.005 260 / 30%) 100%
+      oklch(0.115 0.005 260 / 92%) 0%,
+      oklch(0.085 0.005 260 / 92%) 100%
     );
-    backdrop-filter: blur(24px);
-    -webkit-backdrop-filter: blur(24px);
-    border: 1px solid oklch(1 0 0 / 8%);
+    border: 1px solid oklch(1 0 0 / 9%);
     box-shadow:
-      0 0 0 1px oklch(1 0 0 / 5%),
-      0 4px 24px oklch(0 0 0 / 40%),
+      0 0 0 1px oklch(1 0 0 / 4%),
+      0 4px 18px oklch(0 0 0 / 35%),
       inset 0 1px 0 oklch(1 0 0 / 5%);
     border-radius: var(--radius);
-    transition: border-color 0.3s ease, box-shadow 0.3s ease, transform 0.3s ease;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
   }
 
   .glass-card:hover {
@@ -409,6 +421,17 @@ html.dark,
   }
   .pulse-critical {
     animation: pulse-critical 2s ease-in-out infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .stagger-item,
+    .pulse-critical {
+      animation: none !important;
+    }
+    .gold-accent-top::before,
+    .nav-item-nudge {
+      transition: none !important;
+    }
   }
 }
 

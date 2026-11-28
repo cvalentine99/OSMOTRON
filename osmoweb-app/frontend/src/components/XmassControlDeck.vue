@@ -30,6 +30,7 @@ import {
     updateXmassBoard,
     updateXmassSlot,
 } from '@/services/xmass';
+import { isAuthFailureError } from '@/composables/useSessionResilience';
 import type {
     XmassBifurcationMode,
     XmassBoardState,
@@ -63,6 +64,8 @@ const emit = defineEmits<{
     (event: 'spectrum-stream-change', active: boolean): void;
     (event: 'open-waterfall'): void;
     (event: 'audit-cal-vl', state: XmassBoardState): void;
+    (event: 'auth-expired', reason: string): void;
+    (event: 'poll-error', error: string | null): void;
 }>();
 
 const state = ref<XmassBoardState | null>(null);
@@ -75,6 +78,8 @@ const calSource = ref<'LO' | 'NOISE' | 'LOOPBACK'>('LO');
 const calRunning = ref(false);
 const copiedCmd = ref(false);
 const copiedScript = ref(false);
+const boardConfigGen = ref(0);
+const slotConfigGen = new Map<XmassSlotId, number>();
 
 const ROLE_OPTIONS: Array<{ value: XmassSlotRole; label: string }> = [
     { value: 'gsm_bts', label: '2G GSM BTS' },
@@ -170,7 +175,15 @@ const polarVectors = computed<
     });
 });
 
-function applyNewState(next: XmassBoardState) {
+let lastAppliedStateVersion = 0;
+
+function applyNewState(next: XmassBoardState, forceReconcile = false) {
+    if (!forceReconcile && typeof next.stateVersion === 'number' && next.stateVersion < lastAppliedStateVersion) {
+        return;
+    }
+    if (typeof next.stateVersion === 'number') {
+        lastAppliedStateVersion = Math.max(lastAppliedStateVersion, next.stateVersion);
+    }
     state.value = next;
     if (!next.p1.rfEn && (next.p1.rfLbSw === 1 || next.calPath !== 0 || next.p1.rfNoiseEn)) {
         paShieldConfirmed.value = false;
@@ -183,9 +196,13 @@ async function loadState() {
     loading.value = true;
     errorMsg.value = null;
     try {
-        applyNewState(await fetchXmassState());
+        applyNewState(await fetchXmassState(), true);
+        emit('poll-error', null);
     } catch (err) {
-        errorMsg.value = formatApiError(err);
+        const msg = formatApiError(err);
+        errorMsg.value = msg;
+        emit('poll-error', msg);
+        if (isAuthFailureError(err)) emit('auth-expired', msg);
     } finally {
         loading.value = false;
     }
@@ -227,19 +244,50 @@ async function handleDiscover() {
 
 async function patchBoard(payload: Record<string, unknown>) {
     errorMsg.value = null;
+    const gen = ++boardConfigGen.value;
+    const body = {
+        ...payload,
+        ...(typeof state.value?.stateVersion === 'number' ? { expectedVersion: state.value.stateVersion } : {}),
+        commandId: `xmass-board-${gen}-${Date.now()}`,
+    };
     try {
-        applyNewState(await updateXmassBoard(payload));
+        const next = await updateXmassBoard(body);
+        if (gen !== boardConfigGen.value) return;
+        applyNewState(next);
     } catch (err) {
-        errorMsg.value = formatApiError(err);
+        if (gen !== boardConfigGen.value) return;
+        const msg = formatApiError(err);
+        errorMsg.value = msg;
+        if (isAuthFailureError(err)) {
+            emit('auth-expired', msg);
+        } else if (/\b409\b|stale|version|conflict/i.test(msg)) {
+            void loadState();
+        }
     }
 }
 
 async function patchSlot(slot: XmassSlotId, payload: Record<string, unknown>) {
     errorMsg.value = null;
+    const gen = (slotConfigGen.get(slot) ?? 0) + 1;
+    slotConfigGen.set(slot, gen);
+    const body = {
+        ...payload,
+        ...(typeof state.value?.stateVersion === 'number' ? { expectedVersion: state.value.stateVersion } : {}),
+        commandId: `xmass-slot-${slot}-${gen}-${Date.now()}`,
+    };
     try {
-        applyNewState(await updateXmassSlot(slot, payload));
+        const next = await updateXmassSlot(slot, body);
+        if (gen !== slotConfigGen.get(slot)) return;
+        applyNewState(next);
     } catch (err) {
-        errorMsg.value = formatApiError(err);
+        if (gen !== slotConfigGen.get(slot)) return;
+        const msg = formatApiError(err);
+        errorMsg.value = msg;
+        if (isAuthFailureError(err)) {
+            emit('auth-expired', msg);
+        } else if (/\b409\b|stale|version|conflict/i.test(msg)) {
+            void loadState();
+        }
     }
 }
 
@@ -337,6 +385,10 @@ function setWireFormat(fmt: XmassWireFormat) {
     void patchBoard({ wireFormat: fmt });
 }
 
+defineExpose({
+    refreshState: loadState,
+});
+
 onMounted(() => {
     void loadState();
 });
@@ -355,7 +407,7 @@ onMounted(() => {
                 <AlertTriangle class="w-4 h-4 shrink-0" />
                 <span class="truncate">{{ errorMsg }}</span>
             </span>
-            <button type="button" class="p-0.5 hover:bg-white/10 rounded" @click="errorMsg = null">
+            <button type="button" class="p-0.5 hover:bg-white/10 rounded" aria-label="Dismiss xMASS error" @click="errorMsg = null">
                 <X class="w-4 h-4" />
             </button>
         </div>
@@ -369,7 +421,7 @@ onMounted(() => {
                 <Check class="w-4 h-4 shrink-0" />
                 <span class="truncate">{{ noticeMsg }}</span>
             </span>
-            <button type="button" class="p-0.5 hover:bg-white/10 rounded" @click="noticeMsg = null">
+            <button type="button" class="p-0.5 hover:bg-white/10 rounded" aria-label="Dismiss xMASS notice" @click="noticeMsg = null">
                 <X class="w-4 h-4" />
             </button>
         </div>
@@ -422,6 +474,7 @@ onMounted(() => {
                         class="p-2 rounded-lg transition-colors"
                         :style="tintStyle(GOLD, 10, 24)"
                         title="Re-scan /dev/usdr0..3 PCIe nodes"
+                        aria-label="Re-scan xMASS PCIe nodes"
                         :disabled="loading"
                         @click="handleDiscover"
                     >
@@ -1274,4 +1327,30 @@ onMounted(() => {
             </div>
         </div>
     </div>
+    <section
+        v-else
+        class="glass-card gold-accent-top p-6 flex flex-wrap items-center justify-between gap-3"
+        aria-label="xMASS initialization status"
+    >
+        <div class="flex items-center gap-2.5">
+            <Layers class="w-5 h-5" :style="{ color: errorMsg ? RED : GOLD }" />
+            <div>
+                <h2 class="text-sm font-semibold" :style="{ color: BRIGHT }">
+                    {{ errorMsg ? 'xMASS Control Service Unreachable' : 'Loading Wavelet xMASS 8×8 State...' }}
+                </h2>
+                <p class="text-xs font-mono mt-0.5" :style="{ color: errorMsg ? RED : MUTED }">
+                    {{ errorMsg || 'Querying /api/v1/xmass/state...' }}
+                </p>
+            </div>
+        </div>
+        <button
+            type="button"
+            class="runtime-button inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-semibold"
+            :disabled="loading"
+            @click="loadState"
+        >
+            <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
+            {{ loading ? 'Retrying...' : 'Retry' }}
+        </button>
+    </section>
 </template>

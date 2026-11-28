@@ -1,414 +1,96 @@
-# User Guide
-
-This guide is a user-facing walkthrough for the OsmoWeb BTS Demo. It describes the visible browser workflow and the main controls used to configure, start, monitor, and stop the BTS runtime.
-
-## Before You Start
-
-Make sure that:
-
-- the backend is running
-- the Osmo backend services are running through the scripts from [`wavelet-lab/osmoweb-tools`](https://github.com/wavelet-lab/osmoweb-tools)
-- an SDR device is connected
-- the frontend is open in a supported browser (Chrome, Edge, or other Chromium-based browser)
-- the browser supports WebUSB
-- browser permission prompts are allowed
-- the test phone is carrier-unlocked (network-unlocked), because a carrier-locked phone may not detect or attach to the test network
+# OSMOTRON Operator Console User Guide
 
-Start the Osmo backend services from the `osmoweb-tools` repository before using the web UI:
+This guide covers the repaired **OSMOTRON Operator Console** (`osmoweb-app/frontend`) on `Vue 3 + TypeScript` with the Obsidian dark interface.
 
-```sh
-cd /path/to/osmoweb-tools/scripts
-./start_osmo.sh
-```
+---
 
-Expected startup output looks similar to this:
+## Quick Orientation: Overview First
 
-```text
-user@comp:/path/to/osmoweb-tools/scripts$ ./start_osmo.sh
-Using system binaries
-Osmo path: /path/to/osmoweb-tools/scripts/osmo
-Config path: /path/to/osmoweb-tools/scripts/osmo/config
-Log path: /path/to/osmoweb-tools/scripts/osmo/logs
-INFO    Checking for conflicting old libraries:
-SUCCESS No library conflicts detected
-Checking osmo binaries and configs:
-SUCCESS osmo-stp found at /usr/local/bin/osmo-stp
-SUCCESS osmo-hlr found at /usr/local/bin/osmo-hlr
-SUCCESS osmo-mgw found at /usr/local/bin/osmo-mgw
-SUCCESS osmo-msc found at /usr/local/bin/osmo-msc
-SUCCESS osmo-bsc found at /usr/local/bin/osmo-bsc
-Starting osmo services...
-INFO    Starting osmo-stp...
-INFO    Starting osmo-hlr...
-INFO    Starting osmo-mgw...
-INFO    Starting osmo-msc...
-INFO    Starting osmo-bsc...
-SUCCESS All osmo services started. Logs are being written to /path/to/osmoweb-tools/scripts/osmo/logs
-```
+Opening the console lands on **Operator Overview** (`Overview`), answering three questions above the fold at `1366×768`:
 
-To inspect the Osmo service logs, run:
+1. **Selected Source & Direct Passive Entry** — Shows the active source's device identity (or explicit `Unavailable` status), freshness pill (`LIVE`, `PAUSED`, `STALE`, `IDLE`, `DISCONNECTED`, `ERROR`, `UNKNOWN`), last observation timestamp, and a one-click **Inspect Passive RX** / source drill-down button.
+2. **Attention Queue** — Surfaces scoped faults (GSM WASM worker init failures, backend API offline/auth expiry, safety poll degradation, latched E-STOP/thermal trip, or active cross-tab/process claims) without polluting unrelated screens with GSM-only badges.
+3. **Available RF Sources & Quick Destinations** — Cards for **Passive RX (`Wavelet uSDR`)**, **2G GSM BTS (`WebUSB`)**, **4G LTE eNB (`srsENB`)**, **xMASS 8×8 (`PCIe Slots A–D`)**, plus direct links to **Spectrum & Waterfall**, **Core & SIMs**, **Signaling & PCAP**, **Stack Topology**, **BTS Log Stream**, and the **Statistics** modal.
 
-```sh
-cd /path/to/osmoweb-tools/scripts
-./watch_osmo_logs.sh
-```
+Navigation at narrow viewports (`390×844`) keeps the navigation drawer closed on startup, renders the main operational surface full width, keeps the persistent **Safety Status** pill and **E-STOP** button visible without horizontal page overflow, and returns focus cleanly to the menu button when dismissed with `Escape`.
 
-The log watcher prints entries from services such as `osmo-bsc`, `osmo-hlr`, `osmo-mgw`, `osmo-msc`, `osmo-stp`, `osmo-bts-trx`, and `osmo-trx-usdr`.
+> Navigation between workspaces (`Overview`, `Passive RX`, `GSM`, `LTE`, `xMASS`, `Core`, `Signaling`, `Topology`, `Logs`, `Copilot`, or browser `Back`) is strictly read-only and never starts, stops, or claims SDR hardware.
 
-Example log watcher output:
+---
 
-```text
-user@comp:/path/to/osmoweb-tools/scripts$ ./watch_osmo_logs.sh
-Watching log files in: /path/to/osmoweb-tools/scripts/osmo/logs
-==> /path/to/osmoweb-tools/scripts/osmo/logs/osmo-hlr.log <==
-DMAIN NOTICE hlr starting (hlr.c:817)
-DLGLOBAL NOTICE Available via telnet 127.0.0.1 4258 (telnet_interface.c:88)
-DLCTRL NOTICE CTRL at 127.0.0.1 4259 (control_if.c:1026)
+## Global Safety Bar & Hardware E-STOP
 
-==> /path/to/osmoweb-tools/scripts/osmo/logs/osmo-mgw.log <==
-DLGLOBAL NOTICE Available via telnet 127.0.0.1 4243 (telnet_interface.c:88)
-DLCTRL NOTICE CTRL at 127.0.0.1 4267 (control_if.c:1026)
-DLMGCP NOTICE Configured for MGCP, listen on 127.0.0.1:2427 (mgw_main.c:412)
+The persistent header across every workspace displays:
 
-==> /path/to/osmoweb-tools/scripts/osmo/logs/osmo-msc.log <==
-DSGS NOTICE SGs socket bound to r=NULL<->l=0.0.0.0:29118 (sgs_server.c:186)
-DMSC NOTICE A-interface: SCCP user OsmoMSC-A initialized
-```
+- **Safety Freshness Pill**:
+  - `UNKNOWN` — Startup before the first successful `/api/v1/safety/status` poll, or after continuous poll failures before any valid reading. Never portrayed as nominal.
+  - `CURRENT` (`RX-ONLY` or `NOMINAL`) — Fresh backend safety telemetry.
+  - `STALE` — Safety polling lost after a previously valid snapshot; retains the last known latch and trip timestamp visibly.
+- **Hardware `E-STOP` Button**:
+  - Permanently keeps its stopping identity and position (never morphs into a reset button).
+  - Dispatches `POST /api/v1/safety/estop` immediately and independently without awaiting potentially slow/rejecting local WASM/WebUSB teardown, while running bounded local worker stop in parallel.
+  - Reports clear `Pending`, `Acknowledged`, or `Failed` outcomes.
+- **Deliberate Latch Recovery**:
+  - Clearing a latched E-STOP or thermal trip requires opening the separate **Latch Recovery** dialog, reading the last latch reason/timestamp and backend rules, checking an explicit operator confirmation box, and confirming `POST /api/v1/safety/clear`. No ordinary action clears a safety latch as a side effect.
 
-Some service logs may include NOTICE or ERROR lines while devices and transceivers are starting, stopping, or reconnecting. Interpret them together with the web UI state and the runtime log area.
+---
 
-When the app opens, it performs an automatic login. While this is happening, the page shows:
+## Workspaces & Primary Workflows
 
-```text
-Logging in...
-```
+### 1. Passive RX Spectrum (`Wavelet uSDR` · Receive-Only)
 
-If login fails, the page shows:
+- Dedicated **receive-only** workspace (`rxOnly: true`) showing the **Spectrum & Waterfall** instrument immediately above the fold, primary tuning/gain controls beside the analyzer, and an expandable **RFIC Inspector** drawer for low-level `LMS6002D` registers and USB bus details.
+- Displays explicit unit-distinct readouts (`MHz` / `kHz` / `Hz`, `MS/s` / `kS/s`, `dBFS`, `dB`, `°C`), distinguishes `— (Unavailable)` sensors from genuine measured `0` (such as `0` stream errors or `0.0 °C`), and honors backend `OSMOTRON_SAFE_RX_ONLY` and cross-tab authoritative bus claims.
+- Clicking **Snap & Analyze** captures a frozen snapshot and navigates cleanly into **RF Copilot (VL)** (`1` navigation click from Passive RX).
 
-```text
-Login failed: <error>
-```
+### 2. Spectrum & Thermal Waterfall (Evidence Provenance)
 
-## Main Screen
+Each RF source (`usdr-passive`, `gsm-bts`, `lte-enb`, `xmass:A`..`D`) maintains an independent `SourceSpectrumSession` in `useSpectrumStore`:
 
-After login, the main screen shows the Osmo BTS control interface.
+- **Display Status Clarity**:
+  - `WAITING FOR FIRST FRAME` — Source stream is running, zero frames received yet.
+  - `LIVE` — Streaming frames matching current source/tuning.
+  - `PAUSED` — Held frame frozen; trace canvas, waterfall pixels, hover frequency/power readout, PNG export metrics, and header metadata stay locked to that exact displayed frame even if newer WebSocket frames arrive underneath.
+  - `STALE` — Stream disconnected or frames exceeded freshness threshold while retaining last captured frame.
+  - `LAST FRAME` — Stream stopped while holding the last rendered frame.
+  - `IDLE` — No active acquisition and no retained frames.
+- **Provenance & Pending Tuning**:
+  - Trace, waterfall, cursor hover readout, exported PNG banner, and Copilot attachment all bind strictly to `displayedFrame` (source, direction `RX`/`TX`, canonical device ID such as `wavelet:usb@1/4:<serial>` or `webusb:<vid>:<pid>`, session ID, backend `Seq: #N`, explicit amplitude scale `dBFS (uncalibrated)`, center frequency, sample rate, acquisition timestamp or `Acq: Unavailable` when unprovided, and UI receipt timestamp).
+  - Software loopback links (such as LTE ZMQ bench loopback) are explicitly labeled `SOFTWARE LOOPBACK` and are never counted toward physical hardware-backed RF devices.
+  - Reconfiguring frequency or sample rate while paused or after stopping shows a separate **Pending tuning** indicator without relabeling `displayedFrame`. When concurrent edits occur across tabs or clients, stale mutations fail with HTTP `409 Conflict` and trigger an authoritative read-only state sync rather than silent overwrite or auto-retry.
+  - Waterfall history (bounded at 160 frames) and peak-hold curves are keyed by `(sourceKey, deviceIdentity, channel, centerFreqHz, sampleRateHz)` so switching between sources preserves each source's trace and history without cross-contamination.
 
-The screen contains:
+### 3. 2G GSM BTS (`WebUSB` + WASM Pthreads)
 
-- page header with `Osmo Main`
-- theme toggle
-- SDR device selector
-- BTS radio configuration input
-- `BTS Control` panel
-- runtime log area
+- Consolidated single **2G GSM BTS** workspace hosting WebUSB device selection (`SdrInput`), OsmoBSC GSM band/ARFCN configuration, pre-flight setup readiness helper, RF containment confirmation, **Start / Stop Transceiver**, and GSM-scoped runtime badges (`GSM DL/UL`, `WASM PTHREADS`, `OSMUX ONLY`, `BTS Telemetry`, ARFCN free-spectrum check).
+- Setup helper steps and the **Start Transceiver** button share a single `computeGsmReadiness()` truth evaluator so both always report the exact same primary blocker (`worker initializing`, `worker unavailable`, `RX-only lock`, `safety latch`, `missing device`, or `unconfirmed containment`).
 
-![Main screen in stopped state](images/user-guide/main_screen.png)
+### 4. Secondary Engineering Workspaces
 
-## Select An SDR Device
+- **4G LTE (`srsENB`)** — Wavelet SoapyUSDR sensor probe, EARFCN/PRB configuration, S1-C MME health, attached UE CQI/MCS/BLER/SNR KPIs, ZMQ/USB containment gate, and non-blank error + `Retry` state if offline.
+- **xMASS 8×8 MIMO Array** — PCIe 3.0 x2 4× LMS7002M slot cards (`Slot A`..`D`), `ci16` vs packed `ci16@ci12` bandwidth budgeting, `xmass_ctrl` P0/P1 register audit, per-slot host spectrum streaming, and `xMASS` calibration guardrails.
+- **Core & SIMs** — 5-daemon Osmocom VTY status (`osmo-bsc`, `osmo-msc`, `osmo-hlr`, `osmo-mgw`, `osmo-stp`) and HLR subscriber/SIM management.
+- **Diagnostics (`Signaling & PCAP`, `Stack Topology`, `BTS Log Stream`)** — Collapsed drawer group containing live GSMTAP/Abis signaling inspection (protocol filters, search input, sequence-gap tracking, Wireshark `.pcap` export), stack dataflow topology, and subsystem-filtered `osmo-bts-trx` logs.
 
-Use the SDR device selector to choose the connected device.
+### 5. Nemotron 3.5 Super VL · RF Copilot & Contextual Return
 
-After a device is selected, the app stores its USB vendor and product IDs for the current runtime session. The BTS Start button remains disabled until a valid device is selected.
+- **Immutable Redacted Evidence (Frontend + Server-Side Defense-in-Depth)** — Launching **Snap & Analyze** or **Call Flow RCA (VL)** freezes an `EvidenceAttachment` containing the canvas snapshot, provenance header, `capturedFrame` metadata, and telemetry redacted via `redactCopilotTelemetry` / `redactSensitiveText` (masking subscriber `IMSI`/`MSISDN`/`IMEI`/`TMSI` including hyphenated or Unicode-obfuscated variants, `Ki`/`OPc`/JWT/PEM/URL credentials, and stripping raw/spaced hex payloads across telemetry, custom prompts, and chat history). The backend `AiCopilotService` independently re-redacts all incoming fields before sending to the local LLM endpoint.
+- **Resilience on Endpoint Failure** — If `/api/v1/ai/analyze` fails (e.g. HTTP `502` or local model offline), the captured image, provenance metadata, and redaction summary remain intact on screen. Newer frames arriving on WebSockets never relabel a staged attachment.
+- **Contextual Return** — The **Return** button (`Return to <Origin Workspace> · <Source>`) restores the originating workspace, selected source, and Signaling filter/search/selected-frame state with zero backend mutation calls.
+- **Advisory & Verified Action Lifecycle** — Copilot remains advisory by default:
+  - Recommended gain/tuning actions are bound to the originating `originSessionId` and `originSourceKey`. Cross-session replay and TX actions on `rxOnly` sources (`Passive RX`) are blocked.
+  - Triggered actions move through real states via `useCommandController`: `PENDING` → `VERIFIED` (when hardware/backend readback matches), `ACKNOWLEDGED · UNVERIFIED` (accepted by API without readback), `READBACK MISMATCH`, `REJECTED`, `TIMED OUT`, or `DISMISSED`. Ambiguous outcomes are never retried automatically.
 
-If the browser asks for permission to access the USB device, approve the prompt.
+---
 
-![Selecting an SDR device](images/user-guide/select_sdr.png)
+## Session Updates, Authentication Expiry & Reload Continuity
 
-After a device is selected, its name is shown in the SDR input.
+- **Deferred Service Worker Reload** — When a new PWA service worker takes control during an active acquisition or in-flight command, reload is deferred with a non-disruptive banner (`Apply Update & Reload`). Applying it preserves only non-authoritative UI context (active view, source, signaling filter) in `sessionStorage` and clears runtime locks. **RF safety containment acknowledgments and TX state are never restored automatically across reloads.**
+- **Authentication Expiry Overlay** — On HTTP `401` / session expiration, the console surfaces an inline **Session Expired — Re-authenticate** banner without unmounting `OsmoMain`, keeping captured RF evidence and inspection context intact until credentials are refreshed.
 
-![Selected SDR device](images/user-guide/sdr_selected.png)
+---
 
-## Configure BTS Radio Settings
+## Offline QA vs Live Hardware Boundaries
 
-Use the BTS input to select the GSM radio configuration.
-
-The current demo supports GSM BTS configuration. The app validates:
-
-- radio technology
-- GSM band
-- ARFCN
-
-The default configuration is GSM EGSM 900 with ARFCN 975. When a valid radio configuration is changed, it is saved locally in the browser and restored on the next page load.
-
-Select the GSM band first.
-
-![Selecting a GSM band](images/user-guide/bts_select_gsm_band.png)
-
-Then select or enter the ARFCN value.
-
-![Selecting ARFCN](images/user-guide/bts_select_arfcn.png)
-
-Before starting the BTS, make sure that the selected ARFCN maps to uplink and downlink frequencies that are free in your local test environment. If another signal or device is already using one of those frequencies, phones may fail to see the BTS or fail to attach to it.
-
-## Check The ARFCN Frequencies
-
-Use a spectrum analyzer or a receive-capable SDR with spectrum and waterfall software to inspect the uplink and downlink frequencies associated with the selected ARFCN.
-
-If you do not have dedicated spectrum-analyzer software, you can use the spectrum tools available on [wsdr.io](https://wsdr.io).
-
-> **Important:** Perform the check while the OsmoWeb BTS runtime is stopped. Otherwise, the spectrum view may show the signal generated by your own BTS.
-
-### 1. Find The Uplink And Downlink Frequencies
-
-Select the GSM band and ARFCN in OsmoWeb BTS Demo. The `BTS Control` panel displays the corresponding:
-
-- `RX frequency` - the BTS receive frequency, used for mobile-to-BTS uplink
-- `TX frequency` - the BTS transmit frequency, used for BTS-to-mobile downlink
-
-Record both values before opening the spectrum analyzer.
-
-The ARFCN selector shows the corresponding downlink (`D`) and uplink (`U`) frequencies. In the example below, ARFCN 1000 maps to a 930.2 MHz downlink and an 885.2 MHz uplink.
-
-![Selected ARFCN with downlink and uplink frequencies](images/user-guide/osmoweb_selected_arfcn.png)
-
-### 2. Prepare The Spectrum Analyzer
-
-Open your spectrum-analyzer software and connect or select the receiving device. When using [wsdr.io](https://wsdr.io), open its spectrum/waterfall application and select a receive-capable SDR device.
-
-Use an antenna and SDR configuration suitable for the selected GSM band.
-
-The screenshot below shows the `Monitor` spectrum and waterfall interface on `wsdr.io`.
-
-![Spectrum analyzer main screen](images/user-guide/spectrum_main.png)
-
-Select the receiving SDR when the browser displays the device permission dialog.
-
-![Selecting an SDR for spectrum monitoring](images/user-guide/spectrum_select_sdr.png)
-
-### 3. Check The Downlink Frequency
-
-Set the analyzer center frequency to the `TX frequency` shown in the OsmoWeb BTS control panel.
-
-Configure a span or receive bandwidth wide enough to see the target GSM channel and nearby activity. Start reception and observe both the spectrum and waterfall for a reasonable period.
-
-Look for:
-
-- a persistent carrier at or close to the target frequency
-- repeated bursts or intermittent activity
-- strong nearby signals that may overlap the selected channel
-- a raised noise floor around the target channel
-
-The following screenshot demonstrates setting an example downlink center frequency of 930.2 MHz. The visible peaks and waterfall traces indicate activity around the selected frequency, so this spectrum should be treated as occupied or questionable rather than free.
-
-The analyzer uses a 2 MHz sample rate in this example. A sample rate of approximately 1.083333 MHz is sufficient for the GSM signal; 2 MHz is used to provide some margin and make nearby spectrum activity easier to observe.
-
-![Occupied spectrum around the selected downlink frequency](images/user-guide/spectrum_dl_freq_select.png)
-
-### 4. Check The Uplink Frequency
-
-Repeat the measurement using the `RX frequency` shown in the OsmoWeb BTS control panel.
-
-Uplink activity can be intermittent because mobile devices transmit only when required. Observe the waterfall for longer than a single spectrum update and watch for short bursts near the target frequency.
-
-The following screenshot demonstrates setting the corresponding example uplink center frequency of 885.2 MHz. It also shows visible spectral activity, so this frequency should not be considered clearly free.
-
-Use the same sample-rate guidance for the uplink measurement: approximately 1.083333 MHz is sufficient for GSM, while 2 MHz provides a wider view around the target frequency.
-
-![Occupied spectrum around the selected uplink frequency](images/user-guide/spectrum_ul_freq_select.png)
-
-### 5. Evaluate The Result
-
-The channel is a better candidate when both target frequencies show:
-
-- no persistent carrier
-- no recurring bursts
-- no overlapping strong signal
-- a stable local noise floor
-
-If either frequency appears occupied, return to OsmoWeb BTS Demo and select another valid ARFCN for the chosen GSM band. Then repeat the uplink and downlink checks.
-
-A short observation cannot guarantee that a channel is permanently free. Repeat the measurement at different times when necessary, and follow the spectrum-use rules applicable to your location and test environment.
-
-The screenshot below shows an example of a mostly quiet spectrum. A narrow line exactly at the center frequency can be a receiver or DC-offset artifact rather than an external transmission. Compare the spectrum and waterfall over time before deciding that a channel is free.
-
-![Example of a mostly free spectrum](images/user-guide/specrum_free.png)
-
-> **Note:** The analyzer screenshots use the example pair 930.2 MHz downlink / 885.2 MHz uplink. Always enter the frequencies displayed for the ARFCN you actually selected in OsmoWeb BTS Demo.
-
-## Start The BTS Runtime
-
-After selecting an SDR device and confirming the BTS radio configuration, press `Start` in the `BTS Control` panel.
-
-During startup, the app:
-
-1. validates the selected GSM band and ARFCN
-2. requests a dynamic BTS runtime configuration
-3. opens the BTS in the TRX runtime
-4. opens WebSocket transport
-5. opens the selected USB device
-6. changes the BTS status to `Running`
-
-While the BTS is running, the SDR and BTS inputs are disabled to prevent changing runtime-critical settings mid-session.
-
-Before startup, the `BTS Control` panel shows the stopped state and the `Start` button.
-
-![BTS control before start](images/user-guide/sdr_selected.png)
-
-After startup, the panel changes to the running state and the button changes to `Stop`.
-
-![BTS control running](images/user-guide/started.png)
-
-## Monitor Runtime Metrics
-
-The `BTS Control` panel displays live runtime values:
-
-| Metric | Meaning |
-| --- | --- |
-| `RX frequency` | Current receive frequency derived from the BTS configuration. |
-| `TX frequency` | Current transmit frequency derived from the BTS configuration. |
-| `Cloud connected` | Whether the stream telemetry reports cloud connectivity. |
-| `RX bytes received` | Number of received bytes reported by telemetry. |
-| `TX bytes sent` | Number of transmitted bytes reported by telemetry. |
-| `TX lag behind RX` | Average TX lag behind RX in samples. |
-
-These values update while the runtime is active.
-
-![Runtime metrics while BTS is running](images/user-guide/log_calling.png)
-
-## View BTS Statistics
-
-Press `Statistics` in the `BTS Control` panel to open the statistics modal.
-
-The modal shows a nested tree of runtime statistics. Top-level data includes:
-
-- BTS state
-- selected device
-- radio settings
-- traffic counters
-- Osmo BTS statistics groups
-
-Statistics are polled while the BTS runtime is running. If the BTS is stopped, the runtime statistics are cleared.
-
-Use expandable groups in the modal to inspect deeper values.
-
-The state section shows high-level runtime, device, radio, and traffic values.
-
-![Statistics modal state section](images/user-guide/statistics_state.png)
-
-Expand nested groups to inspect more detailed BTS statistics.
-
-![Expanded statistics group](images/user-guide/statistics_more1.png)
-
-![Additional expanded statistics group](images/user-guide/statistics_more2.png)
-
-## Read Runtime Logs
-
-The log area displays journal log items emitted by the runtime.
-
-As logs arrive, their subsystem names are collected and exposed as filter options by the log component. Use the log area to inspect startup, connection, runtime, and error messages.
-
-![Started runtime logs](images/user-guide/started.png)
-
-![Connected runtime logs](images/user-guide/log_connected.png)
-
-The log area can also show runtime activity such as calls or USSD-related messages.
-
-![Calling log messages](images/user-guide/log_calling.png)
-
-![USSD log messages](images/user-guide/log_ussd.png)
-
-Use filters to narrow the log output by level, subsystem, or search text.
-
-![Filter by log level](images/user-guide/filter_level.png)
-
-![Filter by subsystem](images/user-guide/filter_subsystem.png)
-
-![Filter by search text](images/user-guide/filter_search.png)
-
-## Stop The BTS Runtime
-
-When the BTS is running, the main control button changes to `Stop`.
-
-Press `Stop` to end the runtime session. The app:
-
-1. closes the TRX runtime
-2. releases the dynamic BTS instance
-3. changes the status back to `Stopped`
-4. stops statistics polling
-5. clears runtime statistics
-
-![Stopped state after runtime session](images/user-guide/stopped.png)
-
-## Closing Or Leaving The Page
-
-If the page is hidden or closed while the BTS is running, the app attempts to stop the runtime and release the active BTS instance.
-
-This cleanup is automatic, but it is still best to press `Stop` before closing the page when possible.
-
-## Theme Toggle
-
-Use the theme toggle in the page header to switch the UI theme.
-
-The light theme uses a brighter background and higher contrast for daytime use.
-
-![Light theme](images/user-guide/theme_light.png)
-
-The dark theme uses a darker background for lower-light environments.
-
-![Dark theme](images/user-guide/theme_dark.png)
-
-## Common Problems
-
-### Start Button Is Disabled
-
-Check that:
-
-- an SDR device is selected
-- BTS state is not `Not configured`
-- the app is not already starting or stopping the runtime
-
-### Browser Does Not Show The USB Device
-
-Check that:
-
-- the device is connected
-- the browser supports WebUSB
-- the page is running in a secure browser context
-- browser USB permissions were accepted
-- no other application is using the device
-
-### Statistics Are Empty
-
-Statistics are available only while the BTS runtime is running. Start the BTS first, then open the statistics modal.
-
-### Login Failed
-
-Check that the backend is running and that the frontend API base URL points to the backend.
-
-### Runtime Fails To Start
-
-Check:
-
-- the selected device is valid
-- the selected technology is GSM
-- a GSM band is selected
-- ARFCN is selected
-- the selected ARFCN maps to free uplink and downlink frequencies
-- backend and WebSocket services are reachable
-- browser permissions were granted
-
-Error details may appear in the browser console, the statistics modal state section, or the runtime log area.
-
-### Phone Does Not See Or Attach To The BTS
-
-If a phone does not show `OsmoMSC 2G`, `90170 2G`, or cannot connect after the BTS is running, check the radio environment first.
-
-Make sure that:
-
-- the phone is carrier-unlocked (network-unlocked)
-- the selected GSM band is supported by the phone
-- the selected ARFCN is valid for that band
-- both uplink and downlink frequencies are free; follow [Check The ARFCN Frequencies](#check-the-arfcn-frequencies)
-- no nearby signal, device, or previous test setup is occupying the same channel
-- the SDR device is still selected and active
-- the BTS runtime logs do not show radio or transceiver errors
-
-## Browser Console Messages
-
-The browser console may show runtime diagnostic messages during normal operation. Some messages can appear in red depending on browser styling or the logging method used, even when they are expected runtime output rather than a failure.
-
-Use the console together with the runtime log area and statistics modal when diagnosing a problem.
-
-The screenshot below shows an example of red console messages that are expected during normal operation and do not indicate an application error.
-
-![Browser console with runtime diagnostic messages](images/user-guide/console.png)
+- The automated browser QA suite (`npm run test:browser --prefix osmoweb-app/frontend`) and `bash scripts/verify-stack.sh` verify frontend/backend orchestration, provenance, command lifecycles, E-STOP robustness, and layout offline using deterministic mocked HTTP/WS/WebUSB/Worker harnesses.
+- Physical RF calibration, USB/PCIe driver locking, SoapyUSDR RFIC sensor accuracy, and shielded over-the-air TX testing require separate bench hardware qualification on the target transceiver host.

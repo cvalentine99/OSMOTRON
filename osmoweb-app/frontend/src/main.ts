@@ -6,17 +6,17 @@ import App from './App.vue';
 document.documentElement.classList.add('dark');
 document.documentElement.setAttribute('data-theme', 'dark');
 
-const autoRefresh = true; // Auto-refresh when a new service worker activates
-
 const app = createApp(App);
 app.mount('#app');
 
-if (autoRefresh && 'serviceWorker' in navigator) {
-    let refreshing = false;
+// Defer service worker updates instead of silently reloading mid-acquisition or mid-command.
+if ('serviceWorker' in navigator) {
+    let notified = false;
 
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-        if (refreshing) return;
-        refreshing = true;
-        window.location.reload();
+        if (notified) return;
+        notified = true;
+        (window as Window & { __osmotronSwUpdatePending?: boolean }).__osmotronSwUpdatePending = true;
+        window.dispatchEvent(new CustomEvent('osmotron:sw-update-ready'));
     });
 }

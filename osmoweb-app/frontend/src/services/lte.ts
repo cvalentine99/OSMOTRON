@@ -140,6 +140,12 @@ export interface LteEpcStatus {
 }
 
 export interface LteStateResponse {
+    stateVersion?: number;
+    safetyEpoch?: number;
+    lastCommandId?: string | null;
+    sessionId?: string | null;
+    canonicalDeviceId?: string | null;
+    hardwareBacked?: boolean;
     status: LteRunStatus;
     s1Status: LteS1Status;
     pid: number | null;
@@ -177,7 +183,9 @@ export async function discoverLteHardware(): Promise<LteStateResponse> {
     return apiFetch('/api/v1/lte/discover', { method: 'POST' }) as Promise<LteStateResponse>;
 }
 
-export async function updateLteConfig(payload: Partial<LteEnbConfig>): Promise<LteStateResponse> {
+export async function updateLteConfig(
+    payload: Partial<LteEnbConfig> & { expectedVersion?: number; commandId?: string },
+): Promise<LteStateResponse> {
     return apiFetch('/api/v1/lte/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },

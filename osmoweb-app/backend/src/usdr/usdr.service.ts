@@ -11,6 +11,15 @@ import type { ChildProcess } from 'child_process';
 import { existsSync } from 'fs';
 import { resolve } from 'path';
 import { promisify } from 'util';
+import {
+    AsyncResourceSerializer,
+    generateRuntimeSessionId,
+    StateVersionTracker,
+} from '../common/command-coordinator';
+import {
+    canonicalWaveletDeviceId,
+    sanitizeAcquisitionTimestampMs,
+} from '../common/hardware-identity';
 import { sharedWaveletBusRegistry } from '../common/wavelet-bus-registry';
 import { sharedHardwareSafetyService } from '../safety/hardware-safety.service';
 import { parseSoapyUsdrFindOutput, parseSoapyUsdrProbeOutput } from '../lte/lte-earfcn';
@@ -60,7 +69,11 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
     private child: ChildProcess | undefined;
     private mtu: number | null = null;
     private startedAtMs: number | null = null;
+    private sessionId: string | null = null;
+    private frameSeq = 0;
     private lastError: string | null = null;
+    private readonly serializer = new AsyncResourceSerializer();
+    private readonly stateVersions = new StateVersionTracker();
 
     private devices: WaveletSoapyDevice[] = [];
     private probeTelemetry: WaveletUsdrTelemetry | null = null;
@@ -99,7 +112,7 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
             '/usr/local/bin/python3',
         ]);
         this.unregisterEstop = sharedHardwareSafetyService.registerEmergencyStopHandler('UsdrService', async () => {
-            await this.stopRx();
+            await this.stopRxUnlocked();
         });
     }
 
@@ -162,6 +175,10 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
     }
 
     async discoverHardware(): Promise<UsdrStateResponse> {
+        return this.serializer.runExclusive(() => this.discoverHardwareUnlocked());
+    }
+
+    private async discoverHardwareUnlocked(): Promise<UsdrStateResponse> {
         await this.checkPythonSoapyReady();
 
         const busy = this.status === 'starting' || this.status === 'streaming' || this.status === 'stopping';
@@ -192,9 +209,16 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
             }
         }
 
+        this.stateVersions.bump();
         const state = this.getState();
         this.broadcast({ type: 'USDR_STATE', state });
         return state;
+    }
+
+    private getCanonicalDeviceId(): string | null {
+        const activeDev = this.devices.find((d) => d.bus === this.config.bus) ?? null;
+        if (!activeDev) return null;
+        return canonicalWaveletDeviceId(activeDev.bus, activeDev.serial);
     }
 
     getState(): UsdrStateResponse {
@@ -204,6 +228,11 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
         const isPcie = this.config.bus.startsWith('pci/') ||
             this.devices.some((d) => d.bus === this.config.bus && d.transport === 'pcie');
         return {
+            stateVersion: this.stateVersions.current,
+            safetyEpoch: sharedHardwareSafetyService.getSafetyEpoch(),
+            lastCommandId: this.stateVersions.lastCommandId,
+            sessionId: this.sessionId,
+            canonicalDeviceId: this.getCanonicalDeviceId(),
             status: this.status,
             txCapable: false,
             pid: this.child?.pid ?? null,
@@ -225,6 +254,12 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
     }
 
     async updateConfig(input: UpdateUsdrConfigInput): Promise<UsdrStateResponse> {
+        return this.serializer.runExclusive(() => this.updateConfigUnlocked(input));
+    }
+
+    private async updateConfigUnlocked(input: UpdateUsdrConfigInput): Promise<UsdrStateResponse> {
+        this.stateVersions.assertExpectedVersion(input.expectedVersion, 'uSDR passive RX');
+        const startEpoch = sharedHardwareSafetyService.getSafetyEpoch();
         const next: UsdrPassiveConfig = { ...this.config };
         let needsStreamRestart = false;
         const livePatch: Record<string, unknown> = {};
@@ -315,12 +350,16 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
         }
 
         this.config = next;
+        this.stateVersions.bump(input.commandId);
 
         const isActive = this.status === 'starting' || this.status === 'streaming';
         if (isActive) {
             if (needsStreamRestart) {
-                await this.stopRx();
-                return this.startRx();
+                await this.stopRxUnlocked();
+                if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+                    return this.getState();
+                }
+                return this.startRxUnlocked();
             }
             if (Object.keys(livePatch).length > 0 && this.child?.stdin?.writable) {
                 try {
@@ -337,8 +376,16 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
     }
 
     async startRx(): Promise<UsdrStateResponse> {
+        return this.serializer.runExclusive(() => this.startRxUnlocked());
+    }
+
+    private async startRxUnlocked(): Promise<UsdrStateResponse> {
+        const startEpoch = sharedHardwareSafetyService.getSafetyEpoch();
         if (this.status === 'starting' || this.status === 'streaming' || this.status === 'stopping') {
             throw new ConflictException('Wavelet uSDR passive RX stream is already active');
+        }
+        if (sharedHardwareSafetyService.isLatched()) {
+            throw new BadRequestException('Hardware E-STOP latched: clear E-STOP before starting passive RX.');
         }
         if (!this.python3Bin || !this.pythonSoapyReady) {
             await this.checkPythonSoapyReady();
@@ -348,7 +395,10 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
         }
 
         if (!this.config.bus || this.devices.length === 0) {
-            await this.discoverHardware();
+            await this.discoverHardwareUnlocked();
+        }
+        if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+            throw new ConflictException('Passive RX start aborted because Hardware E-STOP fired during setup.');
         }
         if (!this.config.bus || !this.devices.some((d) => d.bus === this.config.bus)) {
             throw new BadRequestException(
@@ -374,13 +424,6 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
             );
         }
 
-        this.status = 'starting';
-        this.startedAtMs = Date.now();
-        this.mtu = null;
-        this.lastError = null;
-        this.liveSensors = null;
-        this.lastFrameSummary = null;
-
         const args = [
             this.workerScriptPath,
             '--bus', this.config.bus,
@@ -403,10 +446,38 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
             this.status = 'stopped';
             throw err;
         }
+        if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+            sharedWaveletBusRegistry.releaseAllForOwner('Passive RX Analyzer (uSDR)');
+            this.status = 'stopped';
+            throw new ConflictException('Passive RX start aborted because Hardware E-STOP fired before spawn.');
+        }
+
+        this.status = 'starting';
+        this.startedAtMs = Date.now();
+        this.sessionId = generateRuntimeSessionId('usdr');
+        this.frameSeq = 0;
+        this.mtu = null;
+        this.lastError = null;
+        this.liveSensors = null;
+        this.lastFrameSummary = null;
         this.readbackMismatch = null;
+        const activeSessionId = this.sessionId;
+        const activeBus = this.config.bus;
+        const activeCanonicalId = this.getCanonicalDeviceId();
 
         const proc = spawn(this.python3Bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
         this.child = proc;
+
+        // Post-spawn E-STOP epoch re-verification
+        if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+            try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+            this.child = undefined;
+            this.sessionId = null;
+            this.status = 'stopped';
+            sharedWaveletBusRegistry.releaseAllForOwner('Passive RX Analyzer (uSDR)');
+            this.stateVersions.bump();
+            throw new ConflictException('Passive RX worker killed immediately because Hardware E-STOP fired mid-spawn.');
+        }
 
         let stdoutAccum = '';
         proc.stdout?.on('data', (chunk: Buffer) => {
@@ -469,7 +540,21 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
                         this.readbackMismatch = nextMismatch;
                         this.broadcast({ type: 'USDR_STATE', state: this.getState() });
                     } else if (msg.type === 'SPECTRUM_FRAME' && msg.frame && typeof msg.frame === 'object') {
-                        const frame = msg.frame as UsdrSpectrumWireFrame;
+                        const rawFrame = msg.frame as UsdrSpectrumWireFrame;
+                        const serverEmitTimestampMs = Date.now();
+                        const acqMs = sanitizeAcquisitionTimestampMs(rawFrame.timestampMs);
+                        const frame: UsdrSpectrumWireFrame = {
+                            ...rawFrame,
+                            sourceKey: 'usdr-passive',
+                            bus: activeBus,
+                            canonicalDeviceId: activeCanonicalId,
+                            sessionId: activeSessionId,
+                            frameSeq: ++this.frameSeq,
+                            amplitudeUnit: 'dBFS',
+                            calibrated: false,
+                            acquisitionTimestampMs: acqMs,
+                            serverEmitTimestampMs,
+                        };
                         this.lastFrameSummary = {
                             peakDbfs: frame.peakDbfs,
                             rmsDbfs: frame.rmsDbfs,
@@ -477,7 +562,7 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
                             snrDb: frame.snrDb,
                             dcOffsetDbfs: frame.dcOffsetDbfs,
                             clipCount: frame.clipCount,
-                            timestampMs: frame.timestampMs,
+                            timestampMs: acqMs ?? serverEmitTimestampMs,
                         };
                         this.broadcast({ type: 'SPECTRUM_FRAME', frame });
                     } else if (msg.type === 'WARN') {
@@ -507,9 +592,11 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
         proc.on('error', (err: Error) => {
             if (this.child !== proc) return;
             this.child = undefined;
+            this.sessionId = null;
             sharedWaveletBusRegistry.releaseAllForOwner('Passive RX Analyzer (uSDR)');
             this.status = 'error';
             this.lastError = err.message;
+            this.stateVersions.bump();
             this.broadcast({ type: 'USDR_STATE', state: this.getState() });
         });
 
@@ -517,6 +604,7 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
             if (this.child !== proc) return;
             const wasStopping = this.status === 'stopping';
             this.child = undefined;
+            this.sessionId = null;
             sharedWaveletBusRegistry.releaseAllForOwner('Passive RX Analyzer (uSDR)');
             if (wasStopping || code === 0 || signal === 'SIGTERM' || signal === 'SIGINT') {
                 this.status = 'stopped';
@@ -526,22 +614,31 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
                     this.lastError = `Passive RX worker exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`;
                 }
             }
+            this.stateVersions.bump();
             this.broadcast({ type: 'USDR_STATE', state: this.getState() });
         });
 
+        this.stateVersions.bump();
         const state = this.getState();
         this.broadcast({ type: 'USDR_STATE', state });
         return state;
     }
 
     async stopRx(): Promise<UsdrStateResponse> {
+        return this.serializer.runExclusive(() => this.stopRxUnlocked());
+    }
+
+    private async stopRxUnlocked(): Promise<UsdrStateResponse> {
         const proc = this.child;
         if (!proc) {
             sharedWaveletBusRegistry.releaseAllForOwner('Passive RX Analyzer (uSDR)');
             this.status = 'stopped';
+            this.sessionId = null;
+            this.stateVersions.bump();
             return this.getState();
         }
         this.status = 'stopping';
+        this.stateVersions.bump();
         this.broadcast({ type: 'USDR_STATE', state: this.getState() });
 
         await new Promise<void>((resolveStop) => {
@@ -593,6 +690,8 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
             }, 4500);
         });
 
+        this.sessionId = null;
+        this.stateVersions.bump();
         const state = this.getState();
         this.broadcast({ type: 'USDR_STATE', state });
         return state;

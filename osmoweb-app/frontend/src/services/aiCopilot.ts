@@ -46,6 +46,11 @@ export interface AiAnalysisResult {
     recommendedActions: AiRecommendedAction[];
     reasoningTrace?: string;
     rawFallbackText?: string;
+    redactionSummary?: {
+        redactedFields: string[];
+        strippedRawPayloads: number;
+        redactedCount: number;
+    };
 }
 
 export interface AiStatusResult {

@@ -1,6 +1,7 @@
 import { BadGatewayException, BadRequestException, GatewayTimeoutException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { sanitizeForPrompt, validateAiEndpointUrl } from './sanitize';
+import type { ServerRedactionReport } from './sanitize';
 
 export type AiSeverity = 'nominal' | 'low' | 'medium' | 'high' | 'critical';
 export type AiPresetMode = 'rf-health' | 'gain-tuning' | 'spur-check' | 'session-rca' | 'custom';
@@ -48,6 +49,7 @@ export interface AiAnalysisResult {
     recommendedActions: AiRecommendedAction[];
     reasoningTrace?: string;
     rawFallbackText?: string;
+    redactionSummary?: ServerRedactionReport;
 }
 
 export interface AiStatusResult {
@@ -331,17 +333,25 @@ export class AiCopilotService {
             validImageUrl = input.waterfallImageBase64;
         }
 
+        const redactionReport: ServerRedactionReport = {
+            redactedFields: [],
+            strippedRawPayloads: 0,
+            redactedCount: 0,
+        };
+
         const preset: AiPresetMode =
             input.preset && input.preset in PRESET_PROMPTS ? input.preset : 'rf-health';
         const userQuestion = sanitizeForPrompt(
             input.prompt && input.prompt.trim() ? input.prompt : PRESET_PROMPTS[preset],
             2000,
+            redactionReport,
+            'prompt',
         );
 
-        // Sanitize structured telemetry (never trust raw log strings, and never crash on truncated JSON!)
-        const parseSanitizedBlock = (value: unknown, maxLen: number): unknown => {
+        // Sanitize & redact structured telemetry server-side (defense-in-depth; never trust raw client input!)
+        const parseSanitizedBlock = (value: unknown, maxLen: number, path: string): unknown => {
             if (!value) return {};
-            const sanitized = sanitizeForPrompt(value, maxLen);
+            const sanitized = sanitizeForPrompt(value, maxLen, redactionReport, path);
             if (!sanitized) return {};
             try {
                 return JSON.parse(sanitized);
@@ -352,19 +362,19 @@ export class AiCopilotService {
         };
 
         const safeLogs = Array.isArray(input.telemetry?.recentLogs)
-            ? input.telemetry!.recentLogs.slice(-120).map((line) => sanitizeForPrompt(line, 300))
+            ? input.telemetry!.recentLogs.slice(-120).map((line, i) => sanitizeForPrompt(line, 300, redactionReport, `recentLogs[${i}]`))
             : [];
 
         const telemetryPayload = {
-            radio: parseSanitizedBlock(input.telemetry?.radio, 2000),
-            spectrum: parseSanitizedBlock(input.telemetry?.spectrum, 2000),
-            streamMeter: parseSanitizedBlock(input.telemetry?.streamMeter, 2000),
-            osmoBtsStatsSummary: sanitizeForPrompt(input.telemetry?.osmoBtsStats ?? {}, 4000),
-            xmassBoardState: input.telemetry?.xmass ? sanitizeForPrompt(input.telemetry.xmass, 5000) : undefined,
-            coreOpsState: input.telemetry?.coreOps ? sanitizeForPrompt(input.telemetry.coreOps, 5000) : undefined,
-            signalingTrace: input.telemetry?.signaling ? sanitizeForPrompt(input.telemetry.signaling, 6000) : undefined,
-            lteEnbState: input.telemetry?.lte ? sanitizeForPrompt(input.telemetry.lte, 5000) : undefined,
-            usdrRficState: input.telemetry?.usdrRfic ? sanitizeForPrompt(input.telemetry.usdrRfic, 4000) : undefined,
+            radio: parseSanitizedBlock(input.telemetry?.radio, 2000, 'radio'),
+            spectrum: parseSanitizedBlock(input.telemetry?.spectrum, 2000, 'spectrum'),
+            streamMeter: parseSanitizedBlock(input.telemetry?.streamMeter, 2000, 'streamMeter'),
+            osmoBtsStatsSummary: sanitizeForPrompt(input.telemetry?.osmoBtsStats ?? {}, 4000, redactionReport, 'osmoBtsStats'),
+            xmassBoardState: input.telemetry?.xmass ? sanitizeForPrompt(input.telemetry.xmass, 5000, redactionReport, 'xmass') : undefined,
+            coreOpsState: input.telemetry?.coreOps ? sanitizeForPrompt(input.telemetry.coreOps, 5000, redactionReport, 'coreOps') : undefined,
+            signalingTrace: input.telemetry?.signaling ? sanitizeForPrompt(input.telemetry.signaling, 6000, redactionReport, 'signaling') : undefined,
+            lteEnbState: input.telemetry?.lte ? sanitizeForPrompt(input.telemetry.lte, 5000, redactionReport, 'lte') : undefined,
+            usdrRficState: input.telemetry?.usdrRfic ? sanitizeForPrompt(input.telemetry.usdrRfic, 4000, redactionReport, 'usdrRfic') : undefined,
             recentLogs: safeLogs,
         };
 
@@ -380,11 +390,11 @@ export class AiCopilotService {
         ];
 
         if (Array.isArray(input.history)) {
-            for (const turn of input.history.slice(-8)) {
+            for (const [idx, turn] of input.history.slice(-8).entries()) {
                 if ((turn.role === 'user' || turn.role === 'assistant') && typeof turn.content === 'string') {
                     messages.push({
                         role: turn.role,
-                        content: sanitizeForPrompt(turn.content, 2000),
+                        content: sanitizeForPrompt(turn.content, 2000, redactionReport, `history[${idx}]`),
                     });
                 }
             }
@@ -498,13 +508,21 @@ export class AiCopilotService {
             latencyMs,
             usedImage: Boolean(validImageUrl),
             ...(reasoningTrace ? { reasoningTrace } : {}),
+            redactionSummary: redactionReport,
         });
     }
 
     private normalizeResult(
         parsed: Record<string, unknown> | null,
         rawText: string,
-        meta: { model: string; apiUrl: string; latencyMs: number; usedImage: boolean; reasoningTrace?: string },
+        meta: {
+            model: string;
+            apiUrl: string;
+            latencyMs: number;
+            usedImage: boolean;
+            reasoningTrace?: string;
+            redactionSummary?: ServerRedactionReport;
+        },
     ): AiAnalysisResult {
         if (!parsed) {
             return {

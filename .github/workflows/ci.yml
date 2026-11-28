@@ -48,3 +48,44 @@ jobs:
       with:
         file: ./coverage/lcov.info
         fail_ci_if_error: false
+
+  osmoweb-app-qa:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js 22.x
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22.x'
+        cache: 'npm'
+
+    - name: Install & build root, osmoweb, and osmoweb-app workspaces
+      run: |
+        npm ci
+        npm run build
+        npm ci --prefix osmoweb
+        npm run build --prefix osmoweb
+        npm ci --prefix osmoweb-app
+
+    - name: Ensure headless Chromium binary for offline browser QA
+      run: |
+        if [ ! -x /usr/bin/google-chrome ] && [ ! -x /usr/bin/chromium ] && [ ! -x /usr/bin/chromium-browser ]; then
+          npx puppeteer browsers install chrome
+        fi
+
+    - name: Build osmoweb-app (frontend + backend)
+      run: npm run build --prefix osmoweb-app
+
+    - name: Run osmoweb-app backend unit/safety tests & frontend source guards
+      run: |
+        npm run test --prefix osmoweb-app/backend
+        npm run test:guards --prefix osmoweb-app/frontend
+
+    - name: Run offline browser behavioral & adversarial QA suites (Cases A-E, T01-T13, AQ01-AQ04)
+      run: npm run test:browser --prefix osmoweb-app/frontend
+
+    - name: Run xMASS hardware safety super-verifier (--shadow)
+      run: node scripts/xmass-super-verifier.mjs --shadow
