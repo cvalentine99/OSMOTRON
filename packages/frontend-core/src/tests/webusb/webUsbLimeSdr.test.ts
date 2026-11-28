@@ -90,4 +90,32 @@ describe('WebUsbLimeSdr', () => {
         expect(rx.id).toBe(7);
         expect(rx.recvsize).toBe(WebUsbLimeSdr.PACKET_SIZE);
     });
+
+    it('open() awaits device.close() and returns false when init_lib fails', async () => {
+        let closed = false;
+        const fakeDevice: any = {
+            vendorId: 0x0403,
+            productId: 0x601f,
+            opened: false,
+            configuration: { interfaces: [{ interfaceNumber: 0 }, { interfaceNumber: 1 }] },
+            open: vi.fn(async () => { fakeDevice.opened = true; }),
+            reset: vi.fn(async () => { }),
+            selectConfiguration: vi.fn(async () => { }),
+            claimInterface: vi.fn(async () => { }),
+            close: vi.fn(async () => {
+                await Promise.resolve();
+                fakeDevice.opened = false;
+                closed = true;
+            }),
+        };
+        const fakeModule: any = {
+            ccall: vi.fn().mockResolvedValue(-29),
+        };
+        const lime = new WebUsbLimeSdr({ fd: 0, vid: 0x0403, pid: 0x601f, module: fakeModule });
+        const ok = await lime.open(fakeDevice);
+        expect(ok).toBe(false);
+        expect(closed).toBe(true);
+        expect(lime.isOpened()).toBe(false);
+        expect(lime.fd).toBe(-1);
+    });
 });

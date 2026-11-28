@@ -126,4 +126,40 @@ describe('RxManager', () => {
         expect(res).toEqual({ samples: 6 });
         mgr.stop();
     });
+
+    it('stops immediately on fatal USB disconnect error without spinning', async () => {
+        const onError = vi.fn();
+        const receiveFn = vi.fn().mockRejectedValue(
+            Object.assign(new Error('The device was disconnected.'), { name: 'NotFoundError' }),
+        );
+        const decodeFn = vi.fn();
+
+        const mgr = new RxManager(receiveFn as any, decodeFn as any, () => 64, 0, undefined, {
+            onError,
+            baseBackoffMs: 1,
+        });
+        await mgr.start(16, () => { });
+
+        expect(mgr.isRunning()).toBe(false);
+        expect(receiveFn).toHaveBeenCalledTimes(1);
+        expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    it('stops after maxConsecutiveErrors with backoff instead of spinning forever', async () => {
+        const onError = vi.fn();
+        const receiveFn = vi.fn().mockRejectedValue(new Error('transient transfer error'));
+        const decodeFn = vi.fn();
+
+        const mgr = new RxManager(receiveFn as any, decodeFn as any, () => 64, 0, undefined, {
+            onError,
+            maxConsecutiveErrors: 3,
+            baseBackoffMs: 1,
+            maxBackoffMs: 5,
+        });
+        await mgr.start(16, () => { });
+
+        expect(mgr.isRunning()).toBe(false);
+        expect(receiveFn).toHaveBeenCalledTimes(3);
+        expect(onError).toHaveBeenCalledTimes(3);
+    });
 });

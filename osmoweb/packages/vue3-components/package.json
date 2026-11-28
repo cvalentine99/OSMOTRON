@@ -1,0 +1,76 @@
+{
+    "name": "@osmoweb/vue3-components",
+    "version": "0.6.6",
+    "description": "This is a Vue 3 components package for OsmoWeb",
+    "author": "Timur Davydov <dtv.comp@gmail.com>",
+    "license": "MIT",
+    "keywords": [
+        "vue",
+        "vue3",
+        "components",
+        "osmo",
+        "BtsInput",
+        "BtsConfig",
+        "BTS",
+        "configuration"
+    ],
+    "publishConfig": {
+        "access": "public"
+    },
+    "main": "dist/index.cjs.js",
+    "module": "dist/index.es.js",
+    "types": "dist/index.d.ts",
+    "type": "module",
+    "scripts": {
+        "build": "vue-tsc && tsc-alias && tsc-esm-fix && vite build && npm run build:styles && npm run build:types",
+        "build:styles": "node scripts/build-styles.js",
+        "build:types": "vue-tsc --emitDeclarationOnly",
+        "test": "vitest run",
+        "test:watch": "vitest",
+        "test:coverage": "vitest run --coverage",
+        "prepack": "cp ../../LICENSE ./LICENSE || true",
+        "postpack": "rm -f ./LICENSE"
+    },
+    "dependencies": {
+        "@osmoweb/core": "^0.6.6",
+        "@osmoweb/frontend-core": "^0.6.6",
+        "@websdr/vue3-components": "file:../../../packages/vue3-components"
+    },
+    "devDependencies": {
+        "@vitejs/plugin-vue": "^6.0.7",
+        "@vue/cli-plugin-typescript": "^5.0.9",
+        "@vue/cli-service": "^5.0.9",
+        "@vue/test-utils": "^2.4.10",
+        "happy-dom": "^20.9.0",
+        "sass": "^1.100.0",
+        "vue": "^3.5.35",
+        "vue-tsc": "^3.3.2"
+    },
+    "peerDependencies": {
+        "vue": "^3.5.0"
+    },
+    "sideEffects": [
+        "**/*.css",
+        "**/*.scss",
+        "**/*.sass"
+    ],
+    "exports": {
+        ".": {
+            "types": "./dist/index.d.ts",
+            "import": "./dist/index.es.js",
+            "require": "./dist/index.cjs.js"
+        },
+        "./components": {
+            "types": "./dist/components/index.d.ts",
+            "import": "./dist/components/index.es.js",
+            "require": "./dist/components/index.cjs.js"
+        },
+        "./styles/*": "./dist/styles/*"
+    },
+    "files": [
+        "dist",
+        "!dist/tests",
+        "LICENSE",
+        "README.md"
+    ]
+}

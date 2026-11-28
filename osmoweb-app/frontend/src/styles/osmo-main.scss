@@ -1,0 +1,90 @@
+/* ============================================================================
+   Highest-precedence Obsidian Instrument Panel overrides for
+   @websdr/vue3-components and @osmoweb/vue3-components (loaded after library CSS)
+   ============================================================================ */
+html.dark[data-theme="dark"],
+html.dark[data-theme="dark"] .obsidian-shell {
+    --primary-color: oklch(0.769 0.108 85.805);
+    --primary-hover: oklch(0.82 0.115 85.805);
+    --primary-light: oklch(0.769 0.108 85.805 / 16%);
+    --primary-bg-light: oklch(0.769 0.108 85.805 / 10%);
+    --primary-shadow: oklch(0.769 0.108 85.805 / 22%);
+
+    --secondary-color: oklch(0.18 0.008 260);
+    --secondary-hover: oklch(0.24 0.008 260);
+    --undefined-color: oklch(0.6 0.01 260);
+    --undefined-hover: oklch(0.75 0.01 260);
+    --undefined-shadow: oklch(0.6 0.01 260 / 18%);
+
+    --success-color: oklch(0.723 0.219 149.579);
+    --success-hover: oklch(0.77 0.219 149.579);
+    --success-bg-light: oklch(0.723 0.219 149.579 / 12%);
+    --success-bg-medium: oklch(0.723 0.219 149.579 / 18%);
+    --success-shadow: oklch(0.723 0.219 149.579 / 20%);
+
+    --warning-color: oklch(0.769 0.188 70.08);
+    --warning-hover: oklch(0.82 0.188 70.08);
+    --warning-bg-light: oklch(0.769 0.188 70.08 / 12%);
+    --warning-bg-medium: oklch(0.769 0.188 70.08 / 18%);
+    --warning-shadow: oklch(0.769 0.188 70.08 / 20%);
+
+    --error-color: oklch(0.628 0.258 29.234);
+    --error-hover: oklch(0.68 0.258 29.234);
+    --danger-color: oklch(0.628 0.258 29.234);
+    --danger-hover: oklch(0.68 0.258 29.234);
+    --danger-bg-light: oklch(0.628 0.258 29.234 / 12%);
+    --danger-bg-medium: oklch(0.628 0.258 29.234 / 18%);
+    --danger-shadow: oklch(0.628 0.258 29.234 / 22%);
+
+    --info-color: oklch(0.75 0.15 195);
+
+    --white: oklch(0.08 0.005 260);
+    --light: oklch(0.11 0.006 260);
+    --dark: oklch(0.95 0.005 85);
+    --muted: oklch(0.6 0.01 260);
+    --border: oklch(1 0 0 / 8%);
+    --border-light: oklch(1 0 0 / 8%);
+    --border-dark: oklch(1 0 0 / 14%);
+    --disabled-bg: oklch(0.065 0.005 260);
+    --text-muted: oklch(0.6 0.01 260);
+    --text-light: oklch(0.85 0.005 85);
+    --shadow-color: oklch(0 0 0 / 48%);
+    --shadow-color-strong: oklch(0 0 0 / 72%);
+
+    --app-focus-color: oklch(0.769 0.108 85.805 / 60%);
+    --app-focus-ring: 0 0 0 2px oklch(0.769 0.108 85.805 / 14%);
+    --app-focus-ring-inset: inset 0 0 0 2px oklch(0.769 0.108 85.805 / 14%);
+
+    --input-padding: 0.45rem 0.7rem;
+    --input-border-radius: 0.375rem;
+    --input-font-size: 0.75rem;
+    --input-border: 1px solid oklch(1 0 0 / 10%);
+    --dropdown-bg: oklch(0.08 0.005 260);
+    --dropdown-border: 1px solid oklch(1 0 0 / 10%);
+    --dropdown-shadow: 0 12px 36px oklch(0 0 0 / 68%);
+    --dropdown-item-hover-bg: oklch(0.769 0.108 85.805 / 12%);
+    --dropdown-divider: oklch(1 0 0 / 8%);
+
+    --logarea-border: oklch(1 0 0 / 8%);
+    --logarea-filter-bg: oklch(0.075 0.005 260);
+    --logarea-filter-border: oklch(1 0 0 / 8%);
+    --logarea-filter-label-color: oklch(0.6 0.01 260);
+    --logarea-filter-padding: 0.5rem 0.75rem;
+    --logarea-filter-gap: 0.75rem;
+    --logarea-item-padding: 0.75rem;
+    --logarea-text-muted: oklch(0.6 0.01 260);
+
+    --log-fatal: oklch(0.628 0.258 29.234);
+    --log-error: oklch(0.628 0.258 29.234);
+    --log-warning: oklch(0.769 0.188 70.08);
+    --log-info: oklch(0.88 0.005 85);
+    --log-debug: oklch(0.75 0.15 195);
+}
+
+.osmo-main__log-area {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+    min-height: 0;
+    height: 100%;
+}

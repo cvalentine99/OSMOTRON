@@ -4,6 +4,7 @@ import { Strategy, ExtractJwt } from 'passport-jwt';
 import { AuthService } from '@/auth/auth.service';
 import { JWT_CONFIG } from '@/auth/jwt-config.module';
 import type { JwtConfig } from '@/auth/jwt-config.module';
+import { extractJwtFromRequest } from '@/auth/jwt-extract';
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
@@ -13,8 +14,7 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
     ) {
         super({
             jwtFromRequest: ExtractJwt.fromExtractors([
-                (req: any) => req?.cookies?.jwt ?? undefined,
-                ExtractJwt.fromAuthHeaderAsBearerToken(),
+                (req: any) => extractJwtFromRequest(req),
             ]),
             ignoreExpiration: false,
             secretOrKey: jwtConfig.secret,

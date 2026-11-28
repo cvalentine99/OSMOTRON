@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { WebUsbXsdr } from '@/webusb/webUsbWsdr';
+import { WebUsbXsdr, WebUsbUsdr } from '@/webusb/webUsbWsdr';
 import { DataType, COMPLEX_INT16_SIZE } from '@websdr/core/common';
 import { WebUsb } from '@/webusb/webUsbBase';
 
@@ -80,5 +80,33 @@ describe('WebUsbWsdr (WebUsbXsdr)', () => {
         expect(res.samples).toBe(samples);
         expect(res.id).toBe(77);
         expect(res.recvsize).toBe(total);
+    });
+
+    it('WebUsbUsdr.open() awaits device.close() and returns false when init_lib fails', async () => {
+        let closed = false;
+        const fakeDevice: any = {
+            vendorId: 0x3727,
+            productId: 0x1001,
+            opened: false,
+            configuration: { interfaces: [{ interfaceNumber: 0 }] },
+            open: vi.fn(async () => { fakeDevice.opened = true; }),
+            reset: vi.fn(async () => { }),
+            selectConfiguration: vi.fn(async () => { }),
+            claimInterface: vi.fn(async () => { }),
+            close: vi.fn(async () => {
+                await Promise.resolve();
+                fakeDevice.opened = false;
+                closed = true;
+            }),
+        };
+        const fakeModule: any = {
+            ccall: vi.fn().mockResolvedValue(-29),
+        };
+        const usdr = new WebUsbUsdr({ fd: 0, vid: 0x3727, pid: 0x1001, module: fakeModule });
+        const ok = await usdr.open(fakeDevice);
+        expect(ok).toBe(false);
+        expect(closed).toBe(true);
+        expect(usdr.isOpened()).toBe(false);
+        expect(usdr.fd).toBe(-1);
     });
 });

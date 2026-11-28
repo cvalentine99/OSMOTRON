@@ -1,3 +1,4 @@
+import './webUsbDevices.autogen';
 import { initControl, isControlInitialized } from './webUsbDeviceManager';
 import { WebUsb } from './webUsbBase';
 import type {
@@ -9,9 +10,8 @@ import { isDebugMode } from '@/common/debug';
 
 // hoist reusable sets to module scope to avoid recreating them per message
 const NON_MANAGER_TYPES: ReadonlySet<WebUsbRequestType> = new Set([
-    'START', 'STOP', 'GET_OPENED_DEVICE_LIST', 'CLOSE_ALL'
+    'START', 'STOP', 'OPEN', 'GET_OPENED_DEVICE_LIST', 'CLOSE_ALL'
 ]);
-
 
 const NOT_NEEDED_DEVICE_TYPES: ReadonlySet<WebUsbRequestType> = new Set([
     'OPEN', 'CLOSE', 'GET_OPENED_DEVICE_LIST'
@@ -65,13 +65,18 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
                 break;
 
             case 'STOP':
+                await globalThis.webUsbDeviceManager?.closeAll();
                 sendResponse(msg.type, msg.id, isControlInitialized() ? 'ok' : 'error');
                 break;
 
             case 'OPEN': {
                 const m = msg; // narrowed to OPEN
                 await initControl();
-                dev = await globalThis.webUsbDeviceManager!.open(m.vendorId, m.productId);
+                if (!globalThis.webUsbDeviceManager) {
+                    sendResponse(msg.type, msg.id, 'error', -1, 'webUsbDeviceManager is not defined');
+                    break;
+                }
+                dev = await globalThis.webUsbDeviceManager.open(m.vendorId, m.productId);
                 ret = dev !== undefined ? dev.fd : -1;
                 sendResponse(msg.type, msg.id, ret >= 0 ? 'ok' : 'error', ret,
                     ret < 0 ? `error opening a webusb device (vid = 0x${m.vendorId.toString(16)}, pid = 0x${m.productId.toString(16)})` : undefined);
@@ -100,7 +105,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
             case 'GET_SERIAL_NUMBER': {
                 const m = msg;
                 ret = dev!.getSerialNumber();
-                sendResponse(msg.type, msg.id, ret ? 'ok' : 'error', ret, !ret ? `error getting a serial number of webusb device (fd = ${m.fd})` : undefined);
+                sendResponse(msg.type, msg.id, ret !== undefined ? 'ok' : 'error', ret,
+                    ret === undefined ? `error getting a serial number of webusb device (fd = ${m.fd})` : undefined);
                 break;
             }
 
@@ -138,7 +144,15 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
             case 'SEND_TX_PACKET': {
                 const m = msg;
                 dev!.sendTxPacket(m.data, m.opts)
-                    .then((res) => sendResponse(msg.type, msg.id, 'ok', { bytesWritten: res.usbOutTransferResult?.bytesWritten }))
+                    .then((res) => {
+                        const transferResult = res?.usbOutTransferResult
+                            ? {
+                                bytesWritten: res.usbOutTransferResult.bytesWritten,
+                                status: res.usbOutTransferResult.status,
+                            }
+                            : undefined;
+                        sendResponse(msg.type, msg.id, 'ok', { usbOutTransferResult: transferResult });
+                    })
                     .catch(err => sendResponse(msg.type, msg.id, 'error', undefined, String(err)));
                 break;
             }
@@ -186,4 +200,4 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         console.error('webUsb.worker handler failed', e);
         try { self.postMessage({ type: (msg as any)?.type, id: (msg as any)?.id, res: 'error', err: String(e) }); } catch { /* ignore */ }
     }
-}
+};

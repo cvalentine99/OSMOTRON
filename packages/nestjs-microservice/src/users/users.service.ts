@@ -1,5 +1,53 @@
 import { Injectable } from '@nestjs/common';
-import { randomUUID } from 'crypto';
+import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'crypto';
+
+const SCRYPT_PREFIX = 'scrypt';
+const SCRYPT_KEY_LENGTH = 64;
+
+/**
+ * Hash a plaintext password with a random salt using scrypt.
+ * Format: `scrypt$<saltHex>$<derivedKeyHex>`
+ */
+export function hashPassword(password: string, salt?: string): string {
+    const saltHex = salt ?? randomBytes(16).toString('hex');
+    const derived = scryptSync(password, saltHex, SCRYPT_KEY_LENGTH);
+    return `${SCRYPT_PREFIX}$${saltHex}$${derived.toString('hex')}`;
+}
+
+/**
+ * Verify a plaintext password against a stored `scrypt$<salt>$<hash>` string
+ * using constant-time comparison.
+ */
+export function verifyPassword(password: string, storedHash: string): boolean {
+    if (typeof password !== 'string' || typeof storedHash !== 'string') {
+        return false;
+    }
+    const parts = storedHash.split('$');
+    if (parts.length !== 3 || parts[0] !== SCRYPT_PREFIX) {
+        return false;
+    }
+    const [, saltHex, expectedHex] = parts;
+    if (!saltHex || !expectedHex || expectedHex.length % 2 !== 0) {
+        return false;
+    }
+    try {
+        const expected = Buffer.from(expectedHex, 'hex');
+        if (expected.length !== SCRYPT_KEY_LENGTH) {
+            return false;
+        }
+        const derived = scryptSync(password, saltHex, SCRYPT_KEY_LENGTH);
+        return derived.length === expected.length && timingSafeEqual(derived, expected);
+    } catch {
+        return false;
+    }
+}
+
+function isDemoUsersAllowed(): boolean {
+    const raw = process.env.AUTH_ALLOW_DEMO_USERS?.trim().toLowerCase();
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+    return process.env.NODE_ENV !== 'production';
+}
 
 // User entity and SafeUser type
 export interface User {
@@ -7,6 +55,7 @@ export interface User {
     username: string;
     password: string;
     name?: string;
+    roles?: string[];
 }
 
 export type SafeUser = Omit<User, 'password'>;
@@ -49,11 +98,42 @@ export function OmitPassword() {
 
 @Injectable()
 export class UsersService {
-    // Demo users (in real app you should use a real module with DB)
-    private readonly users: User[] = [
-        { id: 1, username: 'admin', password: 'admin', name: 'Administrator' },
-        { id: 2, username: 'user', password: 'user', name: 'User' },
-    ];
+    // In-memory users loaded at startup (in production, replace with a DB-backed module)
+    private readonly users: User[] = [];
+
+    constructor() {
+        const allowDemo = isDemoUsersAllowed();
+        const envAdminPassword = process.env.AUTH_ADMIN_PASSWORD?.trim();
+        const envUserPassword = process.env.AUTH_USER_PASSWORD?.trim();
+
+        const adminPassword = envAdminPassword || (allowDemo ? 'admin' : undefined);
+        const userPassword = envUserPassword || (allowDemo ? 'user' : undefined);
+
+        if (adminPassword) {
+            this.users.push({
+                id: 1,
+                username: 'admin',
+                password: hashPassword(adminPassword),
+                name: 'Administrator',
+                roles: ['admin'],
+            });
+        }
+
+        if (userPassword) {
+            this.users.push({
+                id: 2,
+                username: 'user',
+                password: hashPassword(userPassword),
+                name: 'User',
+                roles: ['user'],
+            });
+        }
+    }
+
+    // Verify a plaintext password against a stored password hash
+    verifyPassword(password: string, storedHash: string): boolean {
+        return verifyPassword(password, storedHash);
+    }
 
     // Find user by username
     async findUser(username: string): Promise<User | undefined> {

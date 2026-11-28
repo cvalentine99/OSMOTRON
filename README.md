@@ -1,142 +1,72 @@
-# WebSDR
+# OSMOTRON
 
-[WebSDR](https://github.com/wavelet-lab/websdr) is an open-source TypeScript monorepo that provides libraries and tools for building web applications that work with Software Defined Radios (SDR) using WebUSB and related browser/node tooling.
+**By Valentine RF** — [github.com/cvalentine99/OSMOTRON](https://github.com/cvalentine99/OSMOTRON)
 
-## Supported SDR hardware
+OSMOTRON is a self-contained, air-gap-capable Multi-RAT Cellular & Wavelet SDR Instrument Panel monorepo combining:
 
-Currently supported SDR devices:
+- **Obsidian Instrument Panel (`osmoweb-app/`):** NestJS control plane + Vue 3 UI + WebAssembly `osmo-bts-trx` 2G GSM BTS + Zero-RF Passive Wavelet uSDR Spectrum Analyzer & Deep RFIC Deck (`0.1 MHz – 3.8 GHz`) + 4G LTE `srsenb` Multi-RAT Deck + Wavelet xMASS 8×8 PCIe Array Control + Live Osmocom Core/HLR Ops + Real-Time GSMTAP `:4729` Signaling/PCAP Lens + Local Multimodal **Nemotron 3.5 Super VL 120B** RF Copilot.
+- **6-Layer Wavelet xMASS Hardware Safety Kernel (`osmoweb-app/backend/src/safety/`, `scripts/xmass-super-verifier.mjs`):** Protects Wavelet uSDR and xMASS 8×8 PCIe (`/dev/usdr0..3`) hardware with global `OSMOTRON_SAFE_RX_ONLY=true` bring-up TX lock, hard `OSMOTRON_MAX_TX_GAIN_DB` gain ceiling, exact `ext_xmass_ctrl.yaml` PA/LNA/Zener register firewall, automatic `75 °C` thermal runaway cutoff & latch, 1-click top-bar `E-STOP`, and a 4-slot PCIe shadow + live `0-TX` qualification Super-Verifier.
+- **Hardened Core Packages (`packages/`, `osmoweb/packages/`):** Locally linked `@websdr/*` and `@osmoweb/*` TypeScript libraries (WebUSB control, WASM BTS runtime, JWT/WS security, StreamMeter).
+- **Hardened Osmocom Core Stack (`osmoweb-tools/`):** 5-daemon Osmocom Docker core (`osmo-bsc`, `osmo-msc`, `osmo-hlr`, `osmo-mgw`, `osmo-stp`) pre-configured for test PLMN `901-70` with `rach emergency call allowed 0`.
 
-1. [Wavelet uSDR](https://docs.wsdr.io/hardware/usdr.html) — can be connected via the [Development Board](https://docs.wsdr.io/hardware/devboard.html) or the [USB adapter](https://docs.wsdr.io/hardware/usbadapter.html).
-2. [Wavelet xSDR](https://docs.wsdr.io/hardware/xsdr.html) — can be connected via the [Development Board](https://docs.wsdr.io/hardware/devboard.html) or the [USB adapter](https://docs.wsdr.io/hardware/usbadapter.html).
-3. [LimeSDR Mini v2](https://limesdr-mini.myriadrf.org/v2.2/) — tested with v2.2; should also work with v2.3 and v2.4.
-4. [SSDR](https://www.crowdsupply.com/wavelet-lab/ssdr)
-5. [XTRX](https://www.crowdsupply.com/fairwaves/xtrx)
-6. RTLSDR - support is in progress
+> **RF Safety Notice:** OSMOTRON enforces hardware and software RF containment interlocks across every transmit path (`rach emergency call allowed 0`, `xMASS P1.RF_EN = OFF` at boot, `OSMOTRON_SAFE_RX_ONLY=true` Day-1 bring-up lock, explicit RF containment confirmation for 2G GSM and 4G LTE TX, and strictly `0-TX` RX-only mode for the Passive uSDR Spectrum Analyzer). Only radiate RF inside an RF-shielded enclosure, through inline coaxial attenuators (≥30–60 dB), or into a 50 Ω dummy load under applicable regulations.
 
-## What is WebSDR?
+## Repository Layout
 
-WebSDR contains utilities, UI components, backend modules, and small test apps to make it easier to build browser-based SDR applications and tooling. The primary goal is to enable interaction with SDR devices connected over USB from web applications (via WebUSB), and to provide supporting building blocks for dashboards, demos, and server-side microservices.
-
-Core capabilities include:
-- [WebUSB device management](docs/webusb/README.md) (requesting devices, selecting devices in UI components).
-- A small Vue 3 component library for dashboards and controls (dropdowns, lists, inputs, log viewers).
-- NestJS modules for microservices (authentication, API scaffolding) useful for backend parts of an SDR web platform.
-- Utility modules: circular buffers, data conversion helpers, string utilities, time helpers and promise helpers used across frontend and backend.
-
-## Documentation
-
-- Docs index: [docs/README.md](docs/README.md)
-- WebUSB / SDR interaction subsystem: [docs/webusb/README.md](docs/webusb/README.md)
-- Manual / hardware tests: [test-apps/README.md](test-apps/README.md)
-
-## Repository layout
-
-Top-level structure (important folders):
-
-```
-packages/
-├─ core/                # Shared domain types, utilities, constants
-├─ frontend-core/       # Front-end utilities and WebUSB adapters
-├─ vue3-components/     # Reusable Vue 3 UI components and styles
-├─ nestjs-microservice/ # NestJS modules (auth, API helpers, microservice wiring)
-docs/                   # Architecture and subsystem documentation
-test-apps/              # Small example/test applications and scripts
+```text
+OSMOTRON/
+├─ osmoweb-app/          # OSMOTRON NestJS backend + Vue 3 Obsidian UI + Hardware Safety Kernel
+├─ osmoweb/              # Hardened @osmoweb/* libraries & WASM osmo-bts-trx runtime
+├─ osmoweb-tools/        # 5-daemon Osmocom Docker Core (PLMN 901-70, RACH EMERG 0)
+├─ packages/             # Hardened @websdr/* libraries (core, frontend-core, vue3-components, nestjs-microservice)
+└─ scripts/
+   ├─ verify-stack.sh            # Unified 3-repo + 4-slot xMASS shadow + live smoke gate
+   └─ xmass-super-verifier.mjs   # 4-slot PCIe shadow chaos harness & live 0-TX hardware qualifier
 ```
 
-Brief package descriptions:
-- `packages/core` — Core shared library with domain types, utilities, constants and radio-related helpers.
-- `packages/frontend-core` — Front-end core utilities, WebUSB adapters, and services used by client apps.
-- `packages/vue3-components` — Vue 3 component library (examples: `SdrInput`, `Dropdown`, `List`, `LogArea`). Built with Vite; ships TypeScript types and styles.
-- `packages/nestjs-microservice` — Reusable NestJS modules for authentication, users, and logging.
-- `test-apps` — Small scripts and demo pages used to test low-level functionality (e.g., `usb-test.ts`).
+## Quick Start
 
-## Published npm packages
+```sh
+# 1. Start the local Osmocom 5-daemon core container
+cd osmoweb-tools
+docker compose up -d
 
-This monorepo publishes several packages under the `@websdr/*` scope. If you only want to consume the libraries (not develop inside the monorepo), install them from npm.
+# 2. Install & build local workspace packages
+cd ..
+npm ci && npm run build
+(cd osmoweb && npm ci && npm run build)
 
-- `@websdr/core` — shared types/constants and small utilities.
-	- Docs: [packages/core/README.md](packages/core/README.md)
-	- Install: `npm install @websdr/core`
-- `@websdr/frontend-core` — frontend utilities (API helpers, WebUSB abstraction).
-	- Docs: [packages/frontend-core/README.md](packages/frontend-core/README.md)
-	- Install: `npm install @websdr/frontend-core`
-- `@websdr/vue3-components` — Vue 3 UI components + styles.
-	- Docs: [packages/vue3-components/README.md](packages/vue3-components/README.md)
-	- Install: `npm install @websdr/vue3-components`
-- `@websdr/nestjs-microservice` — reusable NestJS modules (auth/users/logging).
-	- Docs: [packages/nestjs-microservice/README.md](packages/nestjs-microservice/README.md)
-	- Install: `npm install @websdr/nestjs-microservice`
+# 3. Configure OSMOTRON environment (keep OSMOTRON_SAFE_RX_ONLY=true for Day-1 bring-up)
+cd osmoweb-app
+cp .env.example .env
+npm ci && npm run build
 
-## Quick setup
+# 4. Run the xMASS & uSDR Hardware Safety Super-Verifier (shadow + live 0-TX qualification)
+cd ..
+node scripts/xmass-super-verifier.mjs --all
 
-Install dependencies for the workspace:
-
-```bash
-npm install
+# 5. Launch OSMOTRON on http://localhost:4000/
+cd osmoweb-app
+npm run start
 ```
 
-If you only want to use the libraries as dependencies, see **Published npm packages** above.
+## Full Verification Gate
 
-Build the packages:
+```sh
+# Offline full regression + 4-slot xMASS shadow safety suite:
+./scripts/verify-stack.sh
 
-```bash
-npm run build
+# Include live zero-RF smoke tests against running http://localhost:4000:
+./scripts/verify-stack.sh --live
 ```
 
-Run tests (runs workspace tests):
+## Upstream Attribution & License
 
-```bash
-npm run test
-```
+Built upon upstream open-source libraries by Wavelet Lab (all original licenses preserved):
 
-Run all tests
-```bash
-npm run test:all
-```
+- [wavelet-lab/websdr](https://github.com/wavelet-lab/websdr) (`@websdr/*`)
+- [wavelet-lab/osmoweb](https://github.com/wavelet-lab/osmoweb) (`@osmoweb/*`)
+- [wavelet-lab/osmoweb-app](https://github.com/wavelet-lab/osmoweb-app)
+- [wavelet-lab/osmoweb-tools](https://github.com/wavelet-lab/osmoweb-tools)
 
-Run all tests and watch for changes
-```bash
-npm run test:watch
-```
-
-Run coverage check
-```bash
-npm run test:coverage
-```
-
-## Running test applications
-
-Example test apps live in `test-apps`. To run them:
-
-```bash
-cd test-apps
-npm install
-npm run test:usb
-```
-
-Note: WebUSB requires HTTPS or localhost and browser support. Running tests that access USB devices may require additional browser flags or permissions.
-
-Manual test notes and troubleshooting: [test-apps/README.md](test-apps/README.md)
-
-## Environment / Configuration
-
-`packages/nestjs-microservice` uses the host NestJS application's environment. The package currently reads:
-
-| Variable | Required | Default | Used for |
-| --- | --- | --- | --- |
-| `JWT_SECRET` | Recommended | `just_a_demo_secret_key_you_should_change_me` | JWT signing secret. Set a strong value outside development. |
-| `JWT_ALGORITHM` | No | `HS256` | JWT signing algorithm and verification allowlist. |
-| `JWT_EXPIRES_IN` | No | `1h` | Default access-token lifetime. |
-| `LOG_LEVELS` | No | NestJS default | Optional comma-separated NestJS log levels, or `all`/`on`/`off`, when wired through the logging helpers. |
-| `NODE_ENV` | No | unset | When set to `production`, auth cookies are marked `secure`. |
-
-## Funding
-
-This project is funded through [NGI0 Commons Fund](https://nlnet.nl/commonsfund), a fund established by [NLnet](https://nlnet.nl) with financial support from the European Commission's [Next Generation Internet](https://ngi.eu) program. Learn more at the [NLnet project page](https://nlnet.nl/project/WSDR).
-
-[<img src="https://nlnet.nl/logo/banner.png" alt="NLnet foundation logo" width="20%" />](https://nlnet.nl)
-[<img src="https://nlnet.nl/image/logos/NGI0_tag.svg" alt="NGI Zero Logo" width="20%" />](https://nlnet.nl/commonsfund)
-
-## License
-
-WebSDR is [MIT licensed](https://github.com/wavelet-lab/websdr/blob/main/LICENSE)
+Licensed under the MIT License. See [LICENSE](LICENSE) for details.

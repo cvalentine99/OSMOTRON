@@ -1,0 +1,655 @@
+@import "@fontsource-variable/inter/index.css";
+@import "@fontsource-variable/jetbrains-mono/index.css";
+@import "tailwindcss";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --font-sans: 'Inter Variable', 'Inter', 'SF Pro Display', 'Segoe UI', 'Roboto', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', 'SF Mono', 'Fira Code', monospace;
+  --color-gold: oklch(0.769 0.108 85.805);
+  --color-gold-dim: oklch(0.769 0.108 85.805 / 15%);
+  --color-gold-glow: oklch(0.769 0.108 85.805 / 30%);
+  --color-severity-critical: oklch(0.628 0.258 29.234);
+  --color-severity-high: oklch(0.705 0.213 47.604);
+  --color-severity-medium: oklch(0.769 0.188 70.08);
+  --color-severity-low: oklch(0.723 0.219 149.579);
+  --color-cyan-accent: oklch(0.75 0.15 195);
+}
+
+:root,
+html.dark,
+[data-theme="dark"] {
+  --radius: 0.5rem;
+  --background: oklch(0.05 0 0);
+  --foreground: oklch(0.95 0.005 85);
+  --obsidian-sd: oklch(0.06 0.005 260);
+  --obsidian-topbar: oklch(0.07 0.003 260);
+  --card: oklch(0.12 0.005 260 / 60%);
+  --card-foreground: oklch(0.95 0.005 85);
+  --popover: oklch(0.15 0.008 260 / 92%);
+  --popover-foreground: oklch(0.95 0.005 85);
+  --primary: oklch(0.769 0.108 85.805);
+  --primary-foreground: oklch(0.1 0 0);
+  --secondary: oklch(0.18 0.008 260);
+  --secondary-foreground: oklch(0.85 0.005 85);
+  --muted: oklch(0.22 0.008 260);
+  --muted-foreground: oklch(0.6 0.01 260);
+  --accent: oklch(0.769 0.108 85.805 / 15%);
+  --accent-foreground: oklch(0.769 0.108 85.805);
+  --destructive: oklch(0.628 0.258 29.234);
+  --destructive-foreground: oklch(0.985 0 0);
+  --border: oklch(1 0 0 / 8%);
+  --input: oklch(1 0 0 / 10%);
+  --ring: oklch(0.769 0.108 85.805 / 50%);
+  --chart-1: oklch(0.769 0.108 85.805);
+  --chart-2: oklch(0.75 0.15 195);
+  --chart-3: oklch(0.723 0.219 149.579);
+  --chart-4: oklch(0.769 0.188 70.08);
+  --chart-5: oklch(0.628 0.258 29.234);
+  --sidebar: oklch(0.08 0.005 260);
+  --sidebar-foreground: oklch(0.85 0.005 85);
+  --sidebar-primary: oklch(0.769 0.108 85.805);
+  --sidebar-primary-foreground: oklch(0.1 0 0);
+  --sidebar-accent: oklch(0.769 0.108 85.805 / 12%);
+  --sidebar-accent-foreground: oklch(0.769 0.108 85.805);
+  --sidebar-border: oklch(1 0 0 / 8%);
+  --sidebar-ring: oklch(0.769 0.108 85.805 / 50%);
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+    outline-color: oklch(0.769 0.108 85.805 / 50%);
+  }
+
+  html,
+  body,
+  #app {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background: oklch(0.05 0 0);
+    color: oklch(0.95 0.005 85);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  [type="button"]:not(:disabled),
+  [type="submit"]:not(:disabled),
+  [type="reset"]:not(:disabled),
+  a[href],
+  select:not(:disabled),
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled) {
+    cursor: pointer;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: oklch(0.06 0.005 260);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: oklch(1 0 0 / 12%);
+    border-radius: 3px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: oklch(0.769 0.108 85.805 / 45%);
+  }
+}
+
+@layer components {
+  /* Primary elevated container: 24px frosted glass + inner top highlight + gold hover rim */
+  .glass-card {
+    background: linear-gradient(
+      135deg,
+      oklch(0.15 0.005 260 / 40%) 0%,
+      oklch(0.1 0.005 260 / 30%) 100%
+    );
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    border: 1px solid oklch(1 0 0 / 8%);
+    box-shadow:
+      0 0 0 1px oklch(1 0 0 / 5%),
+      0 4px 24px oklch(0 0 0 / 40%),
+      inset 0 1px 0 oklch(1 0 0 / 5%);
+    border-radius: var(--radius);
+    transition: border-color 0.3s ease, box-shadow 0.3s ease, transform 0.3s ease;
+  }
+
+  .glass-card:hover {
+    border-color: oklch(0.769 0.108 85.805 / 20%);
+    box-shadow:
+      0 0 0 1px oklch(0.769 0.108 85.805 / 10%),
+      0 8px 32px oklch(0 0 0 / 50%),
+      inset 0 1px 0 oklch(1 0 0 / 8%);
+  }
+
+  /* Signature 40px top-left gold rule that sweeps to 100% width on hover */
+  .gold-accent-top {
+    position: relative;
+  }
+  .gold-accent-top::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 40px;
+    height: 2px;
+    border-top-left-radius: var(--radius);
+    background: oklch(0.769 0.108 85.805);
+    transition: width 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    pointer-events: none;
+    z-index: 2;
+  }
+  .gold-accent-top:hover::before {
+    width: 100%;
+    border-top-right-radius: var(--radius);
+  }
+
+  /* Warm off-white -> gold display title gradient */
+  .gradient-text {
+    background: linear-gradient(
+      135deg,
+      oklch(0.95 0.005 85) 0%,
+      oklch(0.769 0.108 85.805) 100%
+    );
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+
+  /* Subtle 40x40px architectural coordinate grid for main scroll canvas */
+  .grid-pattern {
+    background-image:
+      linear-gradient(oklch(1 0 0 / 3%) 1px, transparent 1px),
+      linear-gradient(90deg, oklch(1 0 0 / 3%) 1px, transparent 1px);
+    background-size: 40px 40px;
+  }
+
+  .gold-glow {
+    box-shadow:
+      0 0 20px oklch(0.769 0.108 85.805 / 15%),
+      0 0 40px oklch(0.769 0.108 85.805 / 5%);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .recessed-well {
+    background: oklch(0.06 0.005 260);
+    border: 1px solid oklch(1 0 0 / 8%);
+    border-radius: calc(var(--radius) - 2px);
+  }
+
+  /* Runtime controls & buttons */
+  .runtime-field {
+    background: oklch(0.08 0.005 260);
+    border: 1px solid oklch(1 0 0 / 10%);
+    color: oklch(0.95 0.005 85);
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+  }
+  .runtime-field:focus {
+    outline: none;
+    border-color: oklch(0.769 0.108 85.805 / 55%);
+    box-shadow: 0 0 0 2px oklch(0.769 0.108 85.805 / 10%);
+  }
+
+  .runtime-button {
+    color: oklch(0.769 0.108 85.805);
+    background: oklch(0.769 0.108 85.805 / 12%);
+    border: 1px solid oklch(0.769 0.108 85.805 / 25%);
+    transition: background-color 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+  }
+  .runtime-button:hover:not(:disabled) {
+    background: oklch(0.769 0.108 85.805 / 20%);
+    border-color: oklch(0.769 0.108 85.805 / 45%);
+    box-shadow: 0 0 18px oklch(0.769 0.108 85.805 / 14%);
+  }
+  .runtime-button:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .runtime-button-danger {
+    color: oklch(0.628 0.258 29.234);
+    background: oklch(0.628 0.258 29.234 / 14%);
+    border: 1px solid oklch(0.628 0.258 29.234 / 32%);
+    transition: background-color 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+  }
+  .runtime-button-danger:hover:not(:disabled) {
+    background: oklch(0.628 0.258 29.234 / 22%);
+    border-color: oklch(0.628 0.258 29.234 / 52%);
+    box-shadow: 0 0 18px oklch(0.628 0.258 29.234 / 18%);
+  }
+
+  .runtime-tab {
+    color: oklch(0.6 0.01 260);
+    border: 1px solid transparent;
+    transition: all 0.2s ease;
+  }
+  .runtime-tab[aria-selected="true"] {
+    color: oklch(0.769 0.108 85.805);
+    background: oklch(0.769 0.108 85.805 / 12%);
+    border-color: oklch(0.769 0.108 85.805 / 25%);
+  }
+
+  .runtime-evidence-facts {
+    display: grid;
+    grid-template-columns: minmax(90px, 140px) minmax(0, 1fr);
+    gap: 8px 14px;
+    font-size: 11px;
+    line-height: 1.65;
+  }
+  .runtime-evidence-facts dt {
+    color: oklch(0.6 0.01 260);
+  }
+  .runtime-evidence-facts dd {
+    margin: 0;
+    color: oklch(0.85 0.005 85);
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  /* Micro-badge utility */
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.15rem 0.5rem;
+    border-radius: 0.25rem;
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    line-height: 1.35;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  /* Severity utilities */
+  .severity-critical {
+    background: oklch(0.628 0.258 29.234 / 15%);
+    color: oklch(0.628 0.258 29.234);
+    border: 1px solid oklch(0.628 0.258 29.234 / 30%);
+  }
+  .severity-high {
+    background: oklch(0.705 0.213 47.604 / 15%);
+    color: oklch(0.705 0.213 47.604);
+    border: 1px solid oklch(0.705 0.213 47.604 / 30%);
+  }
+  .severity-medium {
+    background: oklch(0.769 0.188 70.08 / 15%);
+    color: oklch(0.769 0.188 70.08);
+    border: 1px solid oklch(0.769 0.188 70.08 / 30%);
+  }
+  .severity-low {
+    background: oklch(0.723 0.219 149.579 / 15%);
+    color: oklch(0.723 0.219 149.579);
+    border: 1px solid oklch(0.723 0.219 149.579 / 30%);
+  }
+
+  /* Custom Obsidian Gold Range Slider */
+  .obsidian-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: oklch(0.22 0.008 260);
+    outline: none;
+  }
+  .obsidian-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 999px;
+    background: oklch(0.769 0.108 85.805);
+    border: 2px solid oklch(0.08 0.005 260);
+    box-shadow: 0 0 10px oklch(0.769 0.108 85.805 / 45%);
+    cursor: pointer;
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+  }
+  .obsidian-slider::-webkit-slider-thumb:hover {
+    transform: scale(1.14);
+    box-shadow: 0 0 14px oklch(0.769 0.108 85.805 / 70%);
+  }
+  .obsidian-slider::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: 999px;
+    background: oklch(0.769 0.108 85.805);
+    border: 2px solid oklch(0.08 0.005 260);
+    box-shadow: 0 0 10px oklch(0.769 0.108 85.805 / 45%);
+    cursor: pointer;
+  }
+  .obsidian-slider:disabled {
+    opacity: 0.45;
+  }
+
+  /* Sidebar nav item subtle 2px nudge */
+  .nav-item-nudge {
+    transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), background-color 0.2s ease, color 0.2s ease;
+  }
+  .nav-item-nudge:hover {
+    transform: translateX(2px);
+  }
+
+  /* Staggered card entrance (40ms step, y: 20 -> 0) */
+  @keyframes obsidian-stagger-in {
+    from {
+      opacity: 0;
+      transform: translateY(16px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+  .stagger-item {
+    animation: obsidian-stagger-in 0.38s cubic-bezier(0.4, 0, 0.2, 1) both;
+  }
+  .stagger-delay-1 { animation-delay: 40ms; }
+  .stagger-delay-2 { animation-delay: 80ms; }
+  .stagger-delay-3 { animation-delay: 120ms; }
+  .stagger-delay-4 { animation-delay: 160ms; }
+  .stagger-delay-5 { animation-delay: 200ms; }
+  .stagger-delay-6 { animation-delay: 240ms; }
+
+  @keyframes pulse-critical {
+    0%, 100% { box-shadow: 0 0 0 0 oklch(0.628 0.258 29.234 / 45%); }
+    50% { box-shadow: 0 0 0 6px oklch(0.628 0.258 29.234 / 0%); }
+  }
+  .pulse-critical {
+    animation: pulse-critical 2s ease-in-out infinite;
+  }
+}
+
+/* ============================================================================
+   Obsidian Override Layer for @websdr/vue3-components & @osmoweb/vue3-components
+   Maps all library CSS custom properties cleanly onto the Obsidian OKLCH ladder.
+   ============================================================================ */
+:root,
+html.dark,
+[data-theme="dark"],
+.theme-dark {
+  --primary-color: oklch(0.769 0.108 85.805);
+  --primary-hover: oklch(0.82 0.115 85.805);
+  --primary-light: oklch(0.769 0.108 85.805 / 16%);
+  --primary-bg-light: oklch(0.769 0.108 85.805 / 10%);
+  --primary-shadow: oklch(0.769 0.108 85.805 / 22%);
+
+  --secondary-color: oklch(0.18 0.008 260);
+  --secondary-hover: oklch(0.24 0.008 260);
+  --undefined-color: oklch(0.6 0.01 260);
+  --undefined-hover: oklch(0.75 0.01 260);
+  --undefined-shadow: oklch(0.6 0.01 260 / 18%);
+
+  --success-color: oklch(0.723 0.219 149.579);
+  --success-hover: oklch(0.77 0.219 149.579);
+  --success-bg-light: oklch(0.723 0.219 149.579 / 12%);
+  --success-bg-medium: oklch(0.723 0.219 149.579 / 18%);
+  --success-shadow: oklch(0.723 0.219 149.579 / 20%);
+
+  --warning-color: oklch(0.769 0.188 70.08);
+  --warning-hover: oklch(0.82 0.188 70.08);
+  --warning-bg-light: oklch(0.769 0.188 70.08 / 12%);
+  --warning-bg-medium: oklch(0.769 0.188 70.08 / 18%);
+  --warning-shadow: oklch(0.769 0.188 70.08 / 20%);
+
+  --error-color: oklch(0.628 0.258 29.234);
+  --error-hover: oklch(0.68 0.258 29.234);
+  --danger-color: oklch(0.628 0.258 29.234);
+  --danger-hover: oklch(0.68 0.258 29.234);
+  --danger-bg-light: oklch(0.628 0.258 29.234 / 12%);
+  --danger-bg-medium: oklch(0.628 0.258 29.234 / 18%);
+  --danger-shadow: oklch(0.628 0.258 29.234 / 22%);
+
+  --info-color: oklch(0.75 0.15 195);
+
+  /* Surface & ink mapping */
+  --white: oklch(0.08 0.005 260);
+  --light: oklch(0.11 0.006 260);
+  --dark: oklch(0.95 0.005 85);
+  --muted: oklch(0.6 0.01 260);
+  --border-light: oklch(1 0 0 / 8%);
+  --border-dark: oklch(1 0 0 / 14%);
+  --disabled-bg: oklch(0.065 0.005 260);
+  --text-muted: oklch(0.6 0.01 260);
+  --text-light: oklch(0.85 0.005 85);
+  --shadow-color: oklch(0 0 0 / 48%);
+  --shadow-color-strong: oklch(0 0 0 / 72%);
+
+  /* Focus ring -> warm instrument gold */
+  --app-focus-color: oklch(0.769 0.108 85.805 / 60%);
+  --app-focus-ring: 0 0 0 2px oklch(0.769 0.108 85.805 / 14%);
+  --app-focus-ring-inset: inset 0 0 0 2px oklch(0.769 0.108 85.805 / 14%);
+
+  /* Dropdown & LogArea refinements */
+  --input-padding: 0.45rem 0.7rem;
+  --input-border-radius: 0.375rem;
+  --input-font-size: 0.75rem;
+  --input-border: 1px solid oklch(1 0 0 / 10%);
+  --dropdown-bg: oklch(0.08 0.005 260);
+  --dropdown-border: 1px solid oklch(1 0 0 / 10%);
+  --dropdown-shadow: 0 12px 36px oklch(0 0 0 / 68%);
+  --dropdown-item-hover-bg: oklch(0.769 0.108 85.805 / 12%);
+  --dropdown-divider: oklch(1 0 0 / 8%);
+
+  --logarea-border: oklch(1 0 0 / 8%);
+  --logarea-filter-bg: oklch(0.075 0.005 260);
+  --logarea-filter-border: oklch(1 0 0 / 8%);
+  --logarea-filter-label-color: oklch(0.6 0.01 260);
+  --logarea-filter-padding: 0.625rem 0.75rem;
+  --logarea-filter-gap: 0.75rem;
+  --logarea-item-padding: 0.75rem;
+  --logarea-text-muted: oklch(0.6 0.01 260);
+
+  /* Log level semantics */
+  --log-fatal: oklch(0.628 0.258 29.234);
+  --log-error: oklch(0.628 0.258 29.234);
+  --log-warning: oklch(0.769 0.188 70.08);
+  --log-info: oklch(0.88 0.005 85);
+  --log-debug: oklch(0.75 0.15 195);
+}
+
+/* Refine library dropdowns & inputs inside Obsidian shell */
+.obsidian-shell .dropdown-container {
+  width: 100%;
+}
+
+.obsidian-shell .dropdown-trigger {
+  min-height: 2.35rem !important;
+  padding: 0.45rem 0.75rem !important;
+  font-size: 0.75rem !important;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  background-color: oklch(0.08 0.005 260) !important;
+  border: 1px solid oklch(1 0 0 / 10%) !important;
+  border-radius: 0.375rem !important;
+  color: oklch(0.95 0.005 85) !important;
+}
+
+.obsidian-shell .dropdown-trigger:hover:not(.dropdown-trigger--disabled) {
+  border-color: oklch(0.769 0.108 85.805 / 45%) !important;
+  background-color: oklch(0.1 0.006 260) !important;
+  box-shadow: 0 0 0 2px oklch(0.769 0.108 85.805 / 10%) !important;
+}
+
+.obsidian-shell .dropdown-trigger.dropdown-status--error {
+  border-color: oklch(0.769 0.108 85.805 / 32%) !important;
+}
+.obsidian-shell .dropdown-trigger.dropdown-status--error .status-dot {
+  background-color: oklch(0.769 0.108 85.805) !important;
+}
+.obsidian-shell .dropdown-trigger.dropdown-status--success {
+  border-color: oklch(0.723 0.219 149.579 / 40%) !important;
+}
+.obsidian-shell .dropdown-trigger.dropdown-status--success .status-dot {
+  background-color: oklch(0.723 0.219 149.579) !important;
+}
+
+.obsidian-shell .dropdown-trigger .dropdown-arrow svg {
+  width: 1rem !important;
+  height: 1rem !important;
+}
+
+.obsidian-shell .dropdown-panel {
+  background: oklch(0.11 0.008 260 / 96%) !important;
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  border: 1px solid oklch(1 0 0 / 12%) !important;
+  box-shadow: 0 16px 40px oklch(0 0 0 / 75%) !important;
+  z-index: 60 !important;
+}
+
+.obsidian-shell .sdr-input-text,
+.obsidian-shell .bts-input-text {
+  font-size: 0.75rem !important;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: oklch(0.95 0.005 85) !important;
+}
+
+/* Refine BtsConfig popover inside BtsInput */
+.obsidian-shell .bts-config {
+  background: oklch(0.09 0.006 260) !important;
+  color: oklch(0.95 0.005 85) !important;
+  padding: 0.75rem !important;
+}
+.obsidian-shell .bts-config label {
+  font-size: 10px !important;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: oklch(0.6 0.01 260) !important;
+}
+.obsidian-shell .bts-config button[type="submit"],
+.obsidian-shell .bts-config .submit-button {
+  background: oklch(0.769 0.108 85.805 / 15%) !important;
+  color: oklch(0.769 0.108 85.805) !important;
+  border: 1px solid oklch(0.769 0.108 85.805 / 35%) !important;
+  font-size: 11px !important;
+  font-weight: 600;
+}
+.obsidian-shell .bts-config button[type="submit"]:hover,
+.obsidian-shell .bts-config .submit-button:hover {
+  background: oklch(0.769 0.108 85.805 / 24%) !important;
+}
+
+/* Refine LogArea onto recessed L1 SD Obsidian well */
+.obsidian-shell .log-area {
+  min-height: 0;
+  font-family: var(--font-sans);
+}
+.obsidian-shell .log-area .filter {
+  min-height: 2.75rem;
+  padding: 0.5rem 0.75rem;
+  background: oklch(0.075 0.005 260);
+  border: 1px solid oklch(1 0 0 / 8%);
+  border-radius: 0.375rem 0.375rem 0 0;
+  box-shadow: none;
+}
+.obsidian-shell .log-area .filter .label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: oklch(0.6 0.01 260);
+}
+.obsidian-shell .log-area .filter .input {
+  height: 2.35rem;
+  padding: 0.4rem 0.7rem;
+  font-size: 0.75rem;
+  font-family: var(--font-mono);
+  background: oklch(0.08 0.005 260);
+  border: 1px solid oklch(1 0 0 / 10%);
+  color: oklch(0.95 0.005 85);
+}
+.obsidian-shell .log-area .filter .input:focus {
+  outline: none;
+  border-color: oklch(0.769 0.108 85.805 / 55%);
+  box-shadow: 0 0 0 2px oklch(0.769 0.108 85.805 / 10%);
+}
+.obsidian-shell .log-area .filter .is-danger {
+  width: 2.35rem;
+  height: 2.35rem;
+  background: oklch(0.628 0.258 29.234 / 14%);
+  color: oklch(0.628 0.258 29.234);
+  fill: oklch(0.628 0.258 29.234);
+  stroke: oklch(0.628 0.258 29.234);
+  border: 1px solid oklch(0.628 0.258 29.234 / 30%);
+}
+.obsidian-shell .log-area .filter .is-danger:hover {
+  background: oklch(0.628 0.258 29.234 / 24%);
+  border-color: oklch(0.628 0.258 29.234 / 50%);
+}
+.obsidian-shell .log-area .filter-status {
+  min-height: 1.75rem;
+  padding: 0.25rem 0.75rem;
+  font-size: 10px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  background: oklch(0.065 0.005 260);
+  border-left: 1px solid oklch(1 0 0 / 8%);
+  border-right: 1px solid oklch(1 0 0 / 8%);
+  border-bottom: 1px solid oklch(1 0 0 / 6%);
+  color: oklch(0.6 0.01 260);
+}
+.obsidian-shell .log-area .logarea {
+  background: oklch(0.06 0.005 260);
+  border: 1px solid oklch(1 0 0 / 8%);
+  border-top: none;
+  border-radius: 0 0 0.375rem 0.375rem;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}

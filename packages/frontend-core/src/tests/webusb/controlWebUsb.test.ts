@@ -7,6 +7,7 @@ import {
     WebUsbStreamingSync,
 } from '@/webusb/controlWebUsb';
 import { WebUsbManagerMode } from '@/webusb/webUsbManager';
+import { WebUsbDirection } from '@/webusb/deviceParameters';
 import { DataType } from '@websdr/core/common';
 
 describe('ControlWebUsb', () => {
@@ -14,7 +15,6 @@ describe('ControlWebUsb', () => {
     let mockWebUsbManager: any;
 
     beforeEach(() => {
-        // Mocking the Worker class
         (globalThis as any).Worker = class {
             constructor() { }
             addEventListener(_: string, __: any) { }
@@ -38,7 +38,6 @@ describe('ControlWebUsb', () => {
         if (control.isOpen()) {
             await control.close();
         }
-        // Delete Worker mock after test
         delete (globalThis as any).Worker;
     });
 
@@ -76,6 +75,34 @@ describe('ControlWebUsb', () => {
                 mode: WebUsbManagerMode.WORKER,
             });
             expect(ctrl).toBeInstanceOf(ControlWebUsb);
+        });
+    });
+
+    describe('getRequest immutability', () => {
+        it('deep-clones static ControlWebUsb.Requests templates without mutating them', async () => {
+            const origStart = structuredClone(ControlWebUsb.Requests.START_STREAMING);
+            const origFlashWrite = structuredClone(ControlWebUsb.Requests.FLASH_WRITE);
+
+            const req1 = control.getRequest(
+                ControlWebUsb.Requests.START_STREAMING,
+                { samplerate: 5e6, throttleon: 0, mode: WebUsbDirection.RX, param: WebUsbStreamingSync.NONE },
+            );
+            const req2 = control.getRequest(ControlWebUsb.Requests.START_STREAMING, { samplerate: 2e6 });
+            const reqFlash = control.getRequest(
+                ControlWebUsb.Requests.FLASH_WRITE,
+                { offset: 256, checksum: 99 },
+                { req_data: 'AAAA' },
+            );
+
+            expect(req1.req_params.mode).toBe(WebUsbDirection.RX);
+            expect(req1.req_params.throttleon).toBe(0);
+            expect(req2.req_params.mode).toBe(origStart.req_params.mode);
+            expect(req2.req_params.throttleon).toBe(origStart.req_params.throttleon);
+            expect(reqFlash.req_data).toBe('AAAA');
+
+            // Static singletons remain untouched
+            expect(ControlWebUsb.Requests.START_STREAMING).toEqual(origStart);
+            expect(ControlWebUsb.Requests.FLASH_WRITE).toEqual(origFlashWrite);
         });
     });
 
@@ -133,10 +160,71 @@ describe('ControlWebUsb', () => {
             );
         });
 
-        it('should handle START_STREAMING command', async () => {
+        it('handles START_STREAMING prepare-only (DO_NOT_START) vs immediate start sync params', async () => {
             mockWebUsbManager.getStreamStatus.mockResolvedValue('STOPPED');
-            await control.sendCommand('START_STREAMING');
+
+            await control.sendCommand('START_STREAMING', {
+                param: buildWebUsbStreamingParam({ sync: WebUsbStreamingSync.NONE, start: false, restart: true }),
+            });
             expect(mockWebUsbManager.setStreamStatus).toHaveBeenCalledWith(1, 'PREPARED');
+
+            mockWebUsbManager.setStreamStatus.mockClear();
+            await control.sendCommand('START_STREAMING', {
+                param: buildWebUsbStreamingParam({ sync: WebUsbStreamingSync.PPS1, start: true }),
+            });
+            expect(mockWebUsbManager.setStreamStatus).toHaveBeenCalledWith(1, 'STARTED');
+
+            mockWebUsbManager.setStreamStatus.mockClear();
+            await control.sendCommand('START_STREAMING');
+            expect(mockWebUsbManager.setStreamStatus).toHaveBeenCalledWith(1, 'STARTED');
+        });
+
+        it('handles CONTROL_STREAMING with sync params (PPS1, NONE, RESTART) and ignores DONT_TOUCH_TIMESTAMP', async () => {
+            mockWebUsbManager.getStreamStatus.mockResolvedValue('PREPARED');
+
+            await control.sendCommand('CONTROL_STREAMING', {
+                param: WebUsbStreamingParamSpecial.DONT_TOUCH_TIMESTAMP,
+            });
+            expect(mockWebUsbManager.setStreamStatus).not.toHaveBeenCalled();
+
+            await control.sendCommand('CONTROL_STREAMING', {
+                param: WebUsbStreamingSync.PPS1,
+            });
+            expect(mockWebUsbManager.setStreamStatus).toHaveBeenCalledWith(1, 'STARTED');
+
+            mockWebUsbManager.setStreamStatus.mockClear();
+            mockWebUsbManager.getStreamStatus.mockResolvedValue('STARTED');
+            await control.sendCommand('CONTROL_STREAMING', {
+                param: buildWebUsbStreamingParam({ sync: WebUsbStreamingSync.NONE, restart: true }),
+            });
+            expect(mockWebUsbManager.setStreamStatus).toHaveBeenCalledWith(1, 'STARTED');
+        });
+
+        it('sets INVALID when streaming command returns non-zero result', async () => {
+            mockWebUsbManager.getStreamStatus.mockResolvedValue('STOPPED');
+            mockWebUsbManager.sendCommand.mockResolvedValueOnce({ result: -5 });
+
+            await control.sendCommand('START_STREAMING');
+            expect(mockWebUsbManager.setStreamStatus).toHaveBeenLastCalledWith(1, 'INVALID');
+        });
+
+        it('resets PENDING status to INVALID in finally on thrown error (no deadlock)', async () => {
+            let currentStatus: any = 'STOPPED';
+            mockWebUsbManager.getStreamStatus.mockImplementation(async () => currentStatus);
+            mockWebUsbManager.setStreamStatus.mockImplementation(async (_fd: number, s: any) => {
+                currentStatus = s;
+            });
+            mockWebUsbManager.sendCommand.mockRejectedValueOnce(new Error('USB transfer error'));
+
+            await expect(control.sendCommand('START_STREAMING')).rejects.toThrow('USB transfer error');
+            expect(currentStatus).toBe('INVALID');
+
+            // Subsequent streaming command must NOT deadlock on PENDING
+            mockWebUsbManager.sendCommand.mockResolvedValueOnce({ result: 0 });
+            await control.sendCommand('START_STREAMING', {
+                param: buildWebUsbStreamingParam({ sync: WebUsbStreamingSync.NONE, start: true }),
+            });
+            expect(currentStatus).toBe('STARTED');
         });
 
         it('should handle STOP_STREAMING command', async () => {

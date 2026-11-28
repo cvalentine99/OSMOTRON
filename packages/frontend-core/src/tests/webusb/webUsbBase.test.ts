@@ -168,3 +168,69 @@ describe('WebUsb TX queue limits', () => {
         await expect(p2).resolves.toMatchObject({ usbOutTransferResult: { status: 'ok' } });
     });
 });
+
+describe('WebUsb close() and onDisconnect()', () => {
+    it('close() routes close_device through CommandQueue with async ccall after in-flight command', async () => {
+        const order: string[] = [];
+        const cmdDeferred = deferred<Record<string, any>>();
+        const module = createMockModule();
+        module.ccall = vi.fn().mockImplementation(async (name: string) => {
+            order.push(name);
+            return 0;
+        });
+        const device = createMockUSBDevice([]);
+
+        class SlowCmdWebUsb extends TestWebUsb {
+            override async sendCommandToDevice(): Promise<Record<string, any>> {
+                order.push('sendCommand:start');
+                const res = await cmdDeferred.promise;
+                order.push('sendCommand:end');
+                return res;
+            }
+        }
+
+        const inst = new SlowCmdWebUsb({ fd: 2, vid: 0x3727, pid: 0x1001, module: module as any });
+        inst.device = device;
+
+        const cmdPromise = inst.sendCommand({ cmd: 'slow' });
+        const queuedCmd = inst.sendCommand({ cmd: 'queued-should-cancel' });
+        const closePromise = inst.close();
+
+        // Queued command is rejected when close() clears the queue
+        await expect(queuedCmd).rejects.toThrow(/CommandQueue cleared/);
+        // close_device must NOT have executed while slow command is still in flight
+        expect(order).toEqual(['sendCommand:start']);
+
+        cmdDeferred.resolve({ result: 0 });
+        await cmdPromise;
+        await closePromise;
+
+        expect(order).toEqual(['sendCommand:start', 'sendCommand:end', 'close_device']);
+        expect(module.ccall).toHaveBeenCalledWith('close_device', 'number', ['number'], [2], { async: true });
+        expect(inst.fd).toBe(-1);
+        expect(inst.device).toBeUndefined();
+    });
+
+    it('onDisconnect ignores unrelated devices and cleans up when owned device disconnects', async () => {
+        const module = createMockModule();
+        const ownedDevice = createMockUSBDevice([]);
+        const otherDevice = createMockUSBDevice([]);
+        const inst = new TestWebUsb({ fd: 1, vid: 0x3727, pid: 0x1001, module: module as any });
+        inst.device = ownedDevice;
+
+        const disconnectHandler = vi.fn();
+        inst.addEventListener('disconnect', disconnectHandler);
+
+        // Unrelated USB device disconnects -> must be ignored
+        await inst.onDisconnect({} as any, { device: otherDevice } as any);
+        expect(disconnectHandler).not.toHaveBeenCalled();
+        expect(inst.device).toBe(ownedDevice);
+        expect(inst.fd).toBe(1);
+
+        // Owned USB device disconnects -> dispatches event and cleans up
+        await inst.onDisconnect({} as any, { device: ownedDevice } as any);
+        expect(disconnectHandler).toHaveBeenCalledTimes(1);
+        expect(inst.fd).toBe(-1);
+        expect(inst.device).toBeUndefined();
+    });
+});

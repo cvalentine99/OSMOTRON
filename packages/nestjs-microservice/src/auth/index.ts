@@ -1,4 +1,10 @@
 export { JwtAuthGuard } from './jwt-auth.guard';
 export { AuthModule } from './auth.module';
+export { AuthService } from './auth.service';
+export { AuthController } from './auth.controller';
+export { JwtConfigModule, JWT_CONFIG, createJwtConfig } from './jwt-config.module';
+export type { JwtConfig } from './jwt-config.module';
+export { extractJwtFromRequest } from './jwt-extract';
+export type { JwtRequestLike } from './jwt-extract';
 export * from './interfaces';
 export * from './dto';

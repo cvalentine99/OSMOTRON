@@ -23,12 +23,6 @@ describe('JwtAuthGuard constructor', () => {
         expect((guard as any).authService).toBe(mockAuthService);
     });
 
-    // Mock the AuthService module to avoid loading real implementation via path alias
-    vi.mock('@/auth/auth.service', () => {
-        class AuthService { }
-        return { AuthService };
-    });
-
     const makeContext = (req: any): ExecutionContext =>
     ({
         switchToHttp: () => ({

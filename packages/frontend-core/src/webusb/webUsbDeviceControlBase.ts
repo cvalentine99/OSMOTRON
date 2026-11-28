@@ -93,6 +93,7 @@ export class WebUsbDeviceControlBase {
     protected _configuration: DeviceConfiguration;
     protected _state: DeviceParameterState;
     protected _control: ControlWebUsb;
+    protected _startStreamTimer: ReturnType<typeof setTimeout> | undefined = undefined;
 
     constructor(
         params: WebUsbDeviceControlBaseParams = {},
@@ -292,11 +293,21 @@ export class WebUsbDeviceControlBase {
     }
 
     protected schedulePreparedDeviceStreamingStart(delayMs = 0) {
-        setTimeout(() => {
+        this.cancelPreparedDeviceStreamingStart();
+        this._startStreamTimer = setTimeout(() => {
+            this._startStreamTimer = undefined;
+            if (!this.hasOpenDevice) return;
             void this.startPreparedDeviceStreaming().catch((err) => {
                 console.error('WebUsbDeviceControlBase.startPreparedDeviceStreaming:', err);
             });
         }, delayMs);
+    }
+
+    protected cancelPreparedDeviceStreamingStart() {
+        if (this._startStreamTimer !== undefined) {
+            clearTimeout(this._startStreamTimer);
+            this._startStreamTimer = undefined;
+        }
     }
 
     protected async startDeviceStreaming(
@@ -306,6 +317,7 @@ export class WebUsbDeviceControlBase {
     }
 
     protected async stopDeviceStreaming() {
+        this.cancelPreparedDeviceStreamingStart();
         await this.sendControlCommand('STOP_STREAMING');
     }
 
@@ -321,6 +333,7 @@ export class WebUsbDeviceControlBase {
     }
 
     protected async closeDevice() {
+        this.cancelPreparedDeviceStreamingStart();
         await this.closeControl();
         if (this._fd >= 0) {
             await this.getWebUsbManager().close(this._fd);

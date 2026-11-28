@@ -288,11 +288,16 @@ export class ControlWebUsb extends EventTarget {
     }
 
     getRequest(req: Record<string, any>, args = {}, ext_args = {}) {
-        let ret = req
-        if (ret.req_params)
-            Object.assign(ret.req_params, args)
-        Object.assign(ret, ext_args)
-        return ret
+        const ret: Record<string, any> = typeof structuredClone === 'function'
+            ? structuredClone(req)
+            : JSON.parse(JSON.stringify(req));
+        if (ret.req_params && typeof ret.req_params === 'object') {
+            ret.req_params = { ...ret.req_params, ...args };
+        } else if (args && Object.keys(args).length > 0) {
+            ret.req_params = { ...args };
+        }
+        Object.assign(ret, ext_args);
+        return ret;
     }
 
     getRequestBuffer(req: Record<string, any>, args = {}, ext_args = {}) {
@@ -368,48 +373,75 @@ export class ControlWebUsb extends EventTarget {
         if (this.fd < 0) {
             throw new Error(`ControlWebUsb::sendCommand(${cmd}): Error this.fd = ${this.fd}`)
         }
+        let setPending = false;
+        let statusUpdated = false;
         try {
             // Ensure we have a known request template for this command
-            const template = ControlWebUsb.Requests[cmd]
+            const template = ControlWebUsb.Requests[cmd];
             if (!template) {
                 throw new Error(`ControlWebUsb.sendCommand: Unknown command "${String(cmd)}"`)
             }
-            if (cmd === 'START_STREAMING' || cmd === 'STOP_STREAMING' || (cmd === 'CONTROL_STREAMING' && (args as any).param === 0)) {
-                // console.log('START/STOP COMMAND DETECTED', cmd, 'streamSatatus', await this.getStreamStatus())
+            const req = this.getRequest(template, args, ext_args);
+
+            let targetStatus: StreamStatus | undefined = undefined;
+            let forceTransition = false;
+            if (cmd === 'STOP_STREAMING') {
+                targetStatus = 'STOPPED';
+            } else if (cmd === 'START_STREAMING') {
+                const param = Number(req.req_params?.param ?? 0);
+                const isPrepareOnly = (param & WebUsbStreamingParamFlag.DO_NOT_START) !== 0;
+                const isRestart = (param & WebUsbStreamingParamFlag.RESTART) !== 0;
+                targetStatus = isPrepareOnly ? 'PREPARED' : 'STARTED';
+                forceTransition = isRestart;
+            } else if (cmd === 'CONTROL_STREAMING') {
+                const param = Number(req.req_params?.param ?? WebUsbStreamingParamSpecial.DONT_TOUCH_TIMESTAMP);
+                if (param !== WebUsbStreamingParamSpecial.DONT_TOUCH_TIMESTAMP) {
+                    const isPrepareOnly = (param & WebUsbStreamingParamFlag.DO_NOT_START) !== 0;
+                    const isRestart = (param & WebUsbStreamingParamFlag.RESTART) !== 0;
+                    targetStatus = isPrepareOnly ? 'PREPARED' : 'STARTED';
+                    forceTransition = isRestart;
+                }
+            }
+
+            if (targetStatus !== undefined) {
                 while (await this.getStreamStatus() === 'PENDING') await sleep(0.01);
                 const streamStatus = await this.getStreamStatus();
-                if (streamStatus === 'STARTED' && cmd === 'CONTROL_STREAMING' && (args as any).param === 0 ||
-                    streamStatus === 'PREPARED' && cmd === 'START_STREAMING' ||
-                    streamStatus === 'STOPPED' && cmd === 'STOP_STREAMING') {
-                    // console.log('ALREADY STARTED/STOPPED, streamStatus', streamStatus, 'cmd', cmd)
+                if (!forceTransition && streamStatus === targetStatus) {
                     return {};
                 }
                 await this.setStreamStatus('PENDING');
+                setPending = true;
             }
-            const req = this.getRequest(ControlWebUsb.Requests[cmd], args, ext_args);
-            // console.log('REQUEST', req);
+
             if (isDebugMode() || debug_control) {
                 this._start_ms = Date.now();
                 console.log('1. ControlWebUsb.sendCommand(', cmd, ', ', args, ', ', ext_args, '): req =', req);
             }
             const data = await this.sendRawCommand(req);
-            // console.log('DATA', data);
             if (isDebugMode() || debug_control) {
                 this._end_ms = Date.now();
                 console.log('2. ControlWebUsb.sendCommand(', cmd, ', ', args, ', ', ext_args, '): data =', data, 'duration', this._end_ms - this._start_ms);
             }
-            if (cmd === 'START_STREAMING' || cmd === 'STOP_STREAMING' || cmd === 'CONTROL_STREAMING' && (args as any).param === 0) {
-                if (data['error'] === undefined) {
-                    if (cmd === 'START_STREAMING') this.setStreamStatus('PREPARED');
-                    else if (cmd === 'STOP_STREAMING') this.setStreamStatus('STOPPED');
-                    else if (cmd === 'CONTROL_STREAMING' && (args as any).param === 0) this.setStreamStatus('STARTED');
-                } else this.setStreamStatus('INVALID');
+            if (targetStatus !== undefined) {
+                const hasError = !data
+                    || data['error'] !== undefined
+                    || (typeof data['result'] === 'number' && data['result'] !== 0);
+                await this.setStreamStatus(hasError ? 'INVALID' : targetStatus);
+                statusUpdated = true;
             }
 
             return data;
         } catch (err) {
-            console.error('ControlWebUsb.sendCommand:', err)
+            console.error('ControlWebUsb.sendCommand:', err);
             throw err;
+        } finally {
+            if (setPending && !statusUpdated) {
+                try {
+                    await this.setStreamStatus('INVALID');
+                } catch {
+                    // ignore secondary cleanup failure
+                }
+            }
         }
     }
 

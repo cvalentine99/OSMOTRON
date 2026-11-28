@@ -202,16 +202,25 @@ async function testUsb() {
         process.exitCode = 1;
     } finally {
         if (fd !== -1) {
-            webUsbManager?.close(fd);
-            console.log('🔌 Disconnected from USB');
+            try {
+                await webUsbManager?.close(fd);
+                console.log('🔌 Disconnected from USB');
+            } catch (closeErr) {
+                console.error('⚠️  Error closing USB device:', closeErr);
+            }
         }
     }
 }
 
 testUsb()
     .then(() => {
-        console.log('\n✅ USB test completed');
-        process.exit(0);
+        const exitCode = typeof process.exitCode === 'number' ? process.exitCode : 0;
+        if (exitCode === 0) {
+            console.log('\n✅ USB test completed');
+        } else {
+            console.error(`\n❌ USB test completed with exit code ${exitCode}`);
+        }
+        process.exit(exitCode);
     })
     .catch((e) => {
         console.error('\n❌ USB test error:', e);

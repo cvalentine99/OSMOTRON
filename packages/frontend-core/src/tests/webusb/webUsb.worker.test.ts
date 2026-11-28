@@ -1,19 +1,40 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
+let mockInitHandler: (() => Promise<void>) | undefined;
+
 // Mock dependencies used by the worker
 vi.mock('@/webusb/webUsbDeviceManager', () => {
     let initialized = false;
     return {
-        initControl: vi.fn(async () => { initialized = true; }),
+        initControl: vi.fn(async () => {
+            if (mockInitHandler) {
+                await mockInitHandler();
+            }
+            initialized = true;
+        }),
         isControlInitialized: vi.fn(() => initialized),
     };
 });
 
-vi.mock('@/webusb/webUsbBase', () => ({
-    WebUsb: {
-        getDeviceName: (device: any) => device?.name ?? 'dev',
-    },
-}));
+vi.mock('@/webusb/webUsbBase', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('@/webusb/webUsbBase')>();
+    class MockWebUsb extends actual.WebUsb {
+        static override getDeviceName(device: any) {
+            return device?.name ?? 'dev';
+        }
+        getConfiguration(): any { return {}; }
+        getRXSamplesCount(samples: number): number { return samples; }
+        getRXPacketSize(samples: number): number { return samples; }
+        getTXPacketSize(samples: number): number { return samples; }
+        async decodeRxData(): Promise<any> { return {}; }
+        async encodeTxData(): Promise<ArrayBufferLike> { return new ArrayBuffer(0); }
+        async sendCommandToDevice(): Promise<Record<string, any>> { return {}; }
+    }
+    return {
+        ...actual,
+        WebUsb: MockWebUsb,
+    };
+});
 
 type Manager = {
     open: (vid: number, pid: number) => Promise<any | undefined>;
@@ -25,12 +46,14 @@ type Manager = {
 
 const createDev = (fd: number, vid: number, pid: number, opts?: Partial<{
     name: string;
-    serial: string;
+    serial: string | undefined;
+    hasSerialOverride: boolean;
     rxCount: number;
     cmdResult: any;
     dbgResult: any;
     submit: any;
     bytesWritten: number;
+    txStatus: USBTransferStatus;
     streamStatus: any;
     config: any;
     deviceName: string;
@@ -41,12 +64,17 @@ const createDev = (fd: number, vid: number, pid: number, opts?: Partial<{
         pid,
         device: { name: opts?.deviceName ?? `Device-${fd}` },
         getName: vi.fn(() => opts?.name ?? `dev-${fd}`),
-        getSerialNumber: vi.fn(() => opts?.serial ?? `SN-${fd}`),
+        getSerialNumber: vi.fn(() => (opts?.hasSerialOverride ? opts.serial : (opts?.serial ?? `SN-${fd}`))),
         getRXSamplesCount: vi.fn((samples?: number) => (opts?.rxCount ?? samples ?? 0)),
         sendCommand: vi.fn().mockResolvedValue(opts?.cmdResult ?? 'CMD_OK'),
         sendDebugCommand: vi.fn().mockResolvedValue(opts?.dbgResult ?? 'DBG_OK'),
         submitRxPacket: vi.fn().mockResolvedValue(opts?.submit ?? true),
-        sendTxPacket: vi.fn().mockResolvedValue({ usbOutTransferResult: { bytesWritten: opts?.bytesWritten ?? 5 } }),
+        sendTxPacket: vi.fn().mockResolvedValue({
+            usbOutTransferResult: {
+                bytesWritten: opts?.bytesWritten ?? 5,
+                status: opts?.txStatus ?? 'ok',
+            },
+        }),
         getStreamStatus: vi.fn(() => opts?.streamStatus ?? { running: false }),
         setStreamStatus: vi.fn(),
         getConfiguration: vi.fn(() => opts?.config ?? { cfg: 1 }),
@@ -98,7 +126,20 @@ async function sendMessage(msg: any) {
 
 describe('webUsb.worker', () => {
     beforeEach(() => {
+        mockInitHandler = undefined;
         vi.clearAllMocks();
+    });
+
+    it('imports webUsbDevices.autogen so uSDR, xSDR, and LimeSDR are registered in worker realm', async () => {
+        await loadWorker(createManager());
+        const { SDRDevicesIds } = await import('@/webusb/webUsb');
+        expect(SDRDevicesIds).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({ vendorId: 0x3727, productId: 0x1001 }), // uSDR
+                expect.objectContaining({ vendorId: 0x3727, productId: 0x1011 }), // xSDR
+                expect.objectContaining({ vendorId: 0x0403, productId: 0x601f }), // LimeSDR Mini
+            ])
+        );
     });
 
     it('responds with error on invalid message', async () => {
@@ -112,6 +153,18 @@ describe('webUsb.worker', () => {
         await loadWorker(createManager());
         const res = await sendMessage({ type: 'START', id: 's1' });
         expect(res[0]).toMatchObject({ type: 'START', id: 's1', res: 'ok' });
+    });
+
+    it('OPEN awaits initControl() even when manager is not yet initialized', async () => {
+        const mgr = createManager();
+        mockInitHandler = async () => {
+            await Promise.resolve();
+            (globalThis as any).webUsbDeviceManager = mgr;
+        };
+        await loadWorker(undefined);
+        const res = await sendMessage({ type: 'OPEN', id: 'o-race', vendorId: 0x3727, productId: 0x1001 });
+        expect(res[0].res).toBe('ok');
+        expect(res[0].ret).toBeGreaterThan(0);
     });
 
     it('OPEN success returns fd', async () => {
@@ -159,6 +212,19 @@ describe('webUsb.worker', () => {
         expect(res[0]).toMatchObject({ res: 'ok', ret: 'Device A' });
     });
 
+    it('GET_SERIAL_NUMBER treats empty string as ok and undefined as error', async () => {
+        const devEmpty = createDev(7, 0x1, 0x2, { serial: '', hasSerialOverride: true });
+        const devMissing = createDev(8, 0x1, 0x2, { serial: undefined, hasSerialOverride: true });
+        const mgr = createManager({ 7: devEmpty, 8: devMissing });
+        await loadWorker(mgr);
+
+        const res1 = await sendMessage({ type: 'GET_SERIAL_NUMBER', id: 'sn1', fd: 7 });
+        expect(res1[0]).toMatchObject({ res: 'ok', ret: '' });
+
+        const res2 = await sendMessage({ type: 'GET_SERIAL_NUMBER', id: 'sn2', fd: 8 });
+        expect(res2[1]).toMatchObject({ res: 'error' });
+    });
+
     it('SEND_COMMAND resolves and responds ok with payload', async () => {
         const dev = createDev(3, 0x1, 0x2, { cmdResult: { a: 1 } });
         const mgr = createManager({ 3: dev });
@@ -203,12 +269,15 @@ describe('webUsb.worker', () => {
         expect(dev.setStreamStatus).toHaveBeenCalledWith(status);
     });
 
-    it('SEND_TX_PACKET returns bytesWritten only', async () => {
-        const dev = createDev(6, 0x1, 0x2, { bytesWritten: 10 });
+    it('SEND_TX_PACKET returns TXResult shape with usbOutTransferResult', async () => {
+        const dev = createDev(6, 0x1, 0x2, { bytesWritten: 10, txStatus: 'ok' });
         const mgr = createManager({ 6: dev });
         await loadWorker(mgr);
         const res = await sendMessage({ type: 'SEND_TX_PACKET', id: 't1', fd: 6, data: new Uint8Array([1, 2, 3]), opts: {} });
-        expect(res[0]).toMatchObject({ res: 'ok', ret: { bytesWritten: 10 } });
+        expect(res[0]).toMatchObject({
+            res: 'ok',
+            ret: { usbOutTransferResult: { bytesWritten: 10, status: 'ok' } },
+        });
     });
 
     it('GET_RX_SAMPLES_COUNT returns count', async () => {
@@ -237,7 +306,6 @@ describe('webUsb.worker', () => {
 
         const errStr = String(res[0].err);
         expect(errStr.length).toBeGreaterThan(0);
-        // Accept either the explicit 'Unhandled message type' or the actual error produced in this environment
         expect(errStr).toMatch(/Unhandled message type|error getting a webusb device/);
     });
 });

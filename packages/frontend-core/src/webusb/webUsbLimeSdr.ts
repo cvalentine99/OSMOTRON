@@ -127,7 +127,7 @@ export class WebUsbLimeSdr extends WebUsbWasm {
             prevPacketTS = packetTS;
             const samplesCur = Math.min(WebUsbLimeSdr.SAMPLES_PER_PACKET, freeSamples);
             if (samplesCur > 0) {
-                WebUsbWasm.fillData(datatype, output, outBufOffset, DataType.ci16, data.buffer, packetOffset + WebUsbLimeSdr.HEADER_SIZE, samplesCur << 1);
+                WebUsbWasm.fillData(datatype, output, outBufOffset, DataType.ci16, data.buffer, data.byteOffset + packetOffset + WebUsbLimeSdr.HEADER_SIZE, samplesCur << 1);
                 freeSamples -= samplesCur;
             }
         }
@@ -187,24 +187,36 @@ export class WebUsbLimeSdr extends WebUsbWasm {
     async open(device?: USBDevice): Promise<boolean> {
         if (await super.open(device) && this.device) {
             try {
-                // if (!this.device.opened) await this.device.close();
                 await this.device.open();
                 try {
-                    await this.device.reset(); //!!! this causes an error in windows 
+                    await this.device.reset(); //!!! this causes an error in windows
                 } catch (err) {
                     console.warn('Seems you use OS Windows and reset of usb device causes an error: ', err);
                 }
                 if (this.device.configuration === null) await this.device.selectConfiguration(1);
                 await this.device.claimInterface(0);
                 await this.device.claimInterface(1);
-                const res = await this.module?.ccall("init_lib", "number", ["number", "number", "number"],
-                    [this.fd, this.device.vendorId, this.device.productId], { async: true }
+                const res = await this._commandQueue.enqueue(async () =>
+                    await this.module?.ccall("init_lib", "number", ["number", "number", "number"],
+                        [this.fd, this.device!.vendorId, this.device!.productId], { async: true }
+                    )
                 );
-                if (res < 0) this.device.close();
-
+                if (typeof res !== 'number' || res < 0) {
+                    try {
+                        await this.device.close();
+                    } catch { /* ignore close error */ }
+                    this.device = undefined;
+                    this.fd = -1;
+                    return false;
+                }
+                this._lastRecvTimestamp = 0n;
                 return this.isOpened();
             } catch (err) {
-                console.error(err)
+                console.error(err);
+                try {
+                    if (this.device?.opened) await this.device.close();
+                } catch { /* ignore close error */ }
+                this.device = undefined;
                 this.fd = -1;
             }
         }

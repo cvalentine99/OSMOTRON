@@ -1,7 +1,18 @@
 import type { Request } from 'express';
 
-export interface AuthUser {
-    sub?: string;
+export interface JwtPayload {
+    sub?: string | number;
+    username?: string;
+    name?: string;
+    roles?: string[];
+    jti?: string;
+    iat?: number;
+    exp?: number;
+    [key: string]: any;
+}
+
+export interface AuthUser extends JwtPayload {
+    sub?: string | number;
     [key: string]: any;
 }
 

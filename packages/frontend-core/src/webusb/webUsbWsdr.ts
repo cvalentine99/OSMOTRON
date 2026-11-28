@@ -82,7 +82,9 @@ export abstract class WebUsbWsdr extends WebUsbWasm {
         const dataSize = data.byteLength - trailerSize;
         const samplesRecv = (dataSize / COMPLEX_INT16_SIZE) >> 0;
         if (samples !== samplesRecv) {
-            return Promise.reject({ err: new Error(`WebUsbWsdr.parseRxData: Unexpected usb packet size (${samplesRecv} received !== ${samples} expected)`), id: opts?.id });
+            const err = new Error(`WebUsbWsdr.parseRxData: Unexpected usb packet size (${samplesRecv} received !== ${samples} expected)`);
+            if (opts?.id !== undefined) (err as any).id = opts.id;
+            return Promise.reject(err);
         }
         const ts = data.getBigUint64(dataSize, true);
         const overrun = Number(ts & BigInt(0x0000000000ffffff));
@@ -96,7 +98,7 @@ export abstract class WebUsbWsdr extends WebUsbWasm {
         const datatype = opts?.datatype || DataType.ci16;
         const elementSize = (datatype === DataType.cf32 || datatype === DataType.f32) ? COMPLEX_FLOAT_SIZE : COMPLEX_INT16_SIZE;
         const output = opts?.data !== undefined ? opts.data : new SharedArrayBuffer(samplesRecv * elementSize);
-        WebUsbWasm.fillData(datatype, output, 0, DataType.ci16, data.buffer, 0, (dataSize / Int16Array.BYTES_PER_ELEMENT) >> 0);
+        WebUsbWasm.fillData(datatype, output, 0, DataType.ci16, data.buffer, data.byteOffset, (dataSize / Int16Array.BYTES_PER_ELEMENT) >> 0);
 
         this._timestamp += BigInt(overrun * samplesRecv);
 
@@ -158,24 +160,36 @@ export abstract class WebUsbWsdr extends WebUsbWasm {
     async open(device?: USBDevice): Promise<boolean> {
         if (await super.open(device) && this.device) {
             try {
-                // if (!this.device.opened) await this.device.close();
                 await this.device.open();
                 try {
-                    await this.device.reset(); //!!! this causes an error in windows 
+                    await this.device.reset(); //!!! this causes an error in windows
                 } catch (err) {
                     console.warn('Seems you use OS Windows and reset of usb device causes an error: ', err);
                 }
                 if (this.device.configuration === null) await this.device.selectConfiguration(1);
                 const ifaceNum = this.device.configuration?.interfaces[0]?.interfaceNumber ?? 0;
                 await this.device.claimInterface(ifaceNum);
-                const res = await this.module?.ccall("init_lib", "number", ["number", "number", "number"],
-                    [this.fd, this.device.vendorId, this.device.productId], { async: true }
+                const res = await this._commandQueue.enqueue(async () =>
+                    await this.module?.ccall("init_lib", "number", ["number", "number", "number"],
+                        [this.fd, this.device!.vendorId, this.device!.productId], { async: true }
+                    )
                 );
-                if (res < 0) this.device.close();
-
+                if (typeof res !== 'number' || res < 0) {
+                    try {
+                        await this.device.close();
+                    } catch { /* ignore close error */ }
+                    this.device = undefined;
+                    this.fd = -1;
+                    return false;
+                }
+                this._timestamp = 0n;
                 return this.isOpened();
             } catch (err) {
-                console.error(err)
+                console.error(err);
+                try {
+                    if (this.device?.opened) await this.device.close();
+                } catch { /* ignore close error */ }
+                this.device = undefined;
                 this.fd = -1;
             }
         }

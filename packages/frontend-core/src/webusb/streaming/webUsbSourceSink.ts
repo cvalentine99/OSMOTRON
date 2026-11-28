@@ -5,22 +5,28 @@ import { DefaultDeviceConfiguration } from '@/webusb/deviceParameters';
 import { WebUsbDeviceControlBase, WebUsbDeviceControlBaseInitialParams } from '@/webusb/webUsbDeviceControlBase';
 import type { WebUsbDeviceControlBaseParams } from '@/webusb/webUsbDeviceControlBase';
 import type { RXBuffer, RXDecoderOptions, TXResult } from '@/webusb/webUsbBase';
+import { isFatalUsbError } from '@/webusb/rxManager';
 import { DataType } from '@websdr/core/common';
 import { DataSlicer } from '@websdr/core/utils';
 
 
 export class WebUsbSourceSink extends WebUsbDeviceControlBase {
     static MAX_IN_STREAM = 256;//128;
+    static DEFAULT_MAX_CONSECUTIVE_RECEIVE_ERRORS = 8;
     protected _dataSlicer: DataSlicer = new DataSlicer();
     protected _in_stream = 0;
     protected _max_in_stream = 0;
     protected _stream_started = false;
     protected _onData: (buf: SharedArrayBuffer, overrun: number, timestamp: bigint) => void;
+    protected _onError?: (err: unknown) => void;
     protected _onReceiveData: (data: RXBuffer) => Promise<void>;
     protected _onReceiveError: (err: any) => void;
     protected _onTransmitData: (res: TXResult) => void;
     protected _onTransmitError: (err: any) => void;
-    protected _debugTimer: string | number | NodeJS.Timeout | undefined = undefined;
+    protected _debugTimer: ReturnType<typeof setInterval> | undefined = undefined;
+    protected _pollRetryTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+    protected _consecutiveReceiveErrors = 0;
+    protected _maxConsecutiveReceiveErrors: number;
     protected _discard_timestamp: boolean = false;
     protected _firstTimestamp: bigint | undefined = undefined;
     protected _streamMeterData: StreamMeter | undefined = undefined;
@@ -31,6 +37,10 @@ export class WebUsbSourceSink extends WebUsbDeviceControlBase {
         super({ ...params, mode: WebUsbManagerMode.SINGLE }, DefaultDeviceConfiguration);
         this._streamMeterData = params.streamMeterData;
         this._onData = params.onData !== undefined ? params.onData : WebUsbSourceSinkInitialParams.onData!;
+        this._onError = params.onError;
+        this._maxConsecutiveReceiveErrors = params.maxConsecutiveReceiveErrors && params.maxConsecutiveReceiveErrors > 0
+            ? params.maxConsecutiveReceiveErrors
+            : WebUsbSourceSink.DEFAULT_MAX_CONSECUTIVE_RECEIVE_ERRORS;
         this._onReceiveData = this.onReceiveData.bind(this);
         this._onReceiveError = this.onReceiveError.bind(this);
         this._onTransmitData = this.onTransmitData.bind(this);
@@ -96,9 +106,11 @@ export class WebUsbSourceSink extends WebUsbDeviceControlBase {
         this._streamMeterData?.up();
     }
 
-    close() {
-        this.stopStream();
-        void this.closeDevice();
+    async close() {
+        this.cancelPreparedDeviceStreamingStart();
+        this._clearPollRetryTimer();
+        await this.stopStream();
+        await this.closeDevice();
         this._streamMeterData?.down();
     }
 
@@ -108,32 +120,46 @@ export class WebUsbSourceSink extends WebUsbDeviceControlBase {
     }
 
     async stop() {
-        this.stopStream();
+        await this.stopStream();
     }
 
     async startStream() {
         if (this._stream_started) return;
         this._stream_started = true;
         this._in_stream = 0;
+        this._consecutiveReceiveErrors = 0;
+        this._clearPollRetryTimer();
+        this._dataSlicer.clear();
         this._warmupCounter = this.configuration.warmupPackets;
         this._firstTimestamp = undefined;
         this._max_in_stream = WebUsbSourceSink.MAX_IN_STREAM;
-        // console.log(`START STREAMING AT ${Date.now()}`)
 
-        // await this.sendControlCommand('CALIBRATE', { param: 15 });
         await this.startDataPoll();
         this.schedulePreparedDeviceStreamingStart(1000);
-        // this._debugTimer = setInterval(() => {this.sendControlCommand('DEBUG_DUMP')}, 10)
     }
 
     async stopStream() {
+        this.cancelPreparedDeviceStreamingStart();
+        this._clearPollRetryTimer();
         if (!this._stream_started) return;
         this._stream_started = false;
-        clearInterval(this._debugTimer);
-        this._debugTimer = undefined;
+        if (this._debugTimer !== undefined) {
+            clearInterval(this._debugTimer);
+            this._debugTimer = undefined;
+        }
         this._in_stream = 0;
         this._max_in_stream = 0;
-        await this.stopDeviceStreaming();
+        this._consecutiveReceiveErrors = 0;
+        if (this.hasOpenDevice) {
+            await this.stopDeviceStreaming();
+        }
+    }
+
+    protected _clearPollRetryTimer() {
+        if (this._pollRetryTimer !== undefined) {
+            clearTimeout(this._pollRetryTimer);
+            this._pollRetryTimer = undefined;
+        }
     }
 
     async startDataPoll() {
@@ -142,7 +168,7 @@ export class WebUsbSourceSink extends WebUsbDeviceControlBase {
             return;
         }
         const opts: RXDecoderOptions = { datatype: DataType.ci16 };
-        while (this._in_stream < this._max_in_stream) {
+        while (this._in_stream < this._max_in_stream && this._stream_started && this.hasOpenDevice) {
             this.submitDeviceRxPacket(this._streamingPacketSize, opts)
                 .then(this._onReceiveData)
                 .catch(this._onReceiveError)
@@ -152,7 +178,8 @@ export class WebUsbSourceSink extends WebUsbDeviceControlBase {
 
     async sendData(buf: SharedArrayBuffer, offset: number, byteLength: number, datatype: DataType, timestamp?: bigint, sliceSamples?: number) {
         this.ensureDirection(WebUsbDirection.TX, 'TX data');
-        // console.log('sendData', timestamp)
+        const rawTimestamp = (timestamp ?? 0n) + (this._firstTimestamp ?? 0n) - BigInt(this.configuration.txRxDelay);
+        const safeTimestamp = rawTimestamp < 0n ? 0n : rawTimestamp;
         return this.sendDeviceTxPacket(
             {
                 data: buf,
@@ -160,7 +187,7 @@ export class WebUsbSourceSink extends WebUsbDeviceControlBase {
                 byteLength: byteLength,
                 datatype: datatype,
                 discard_timestamp: this._discard_timestamp,
-                timestamp: (timestamp || BigInt(0n)) - BigInt(this.configuration.txRxDelay) + (this._firstTimestamp || BigInt(0))
+                timestamp: safeTimestamp,
             },
             { sliceSamples: sliceSamples })
             .then(this._onTransmitData)
@@ -168,6 +195,7 @@ export class WebUsbSourceSink extends WebUsbDeviceControlBase {
     }
 
     async onReceiveData(data: RXBuffer) {
+        this._consecutiveReceiveErrors = 0;
         if (this._warmupCounter > 0) {
             --this._warmupCounter;
             if (this._in_stream > 0) --this._in_stream;
@@ -178,14 +206,14 @@ export class WebUsbSourceSink extends WebUsbDeviceControlBase {
             console.warn('Starting accepting messages...')
             this._firstTimestamp = data.timestamp;
         }
-        // console.log('RECEIVED DATA', data)
         if (this._streamMeterData) {
             this._streamMeterData.downloaded += data.recvsize;
             this._streamMeterData.overrun += data.overrun;
             this._streamMeterData.realigned = data.realigned;
             this._streamMeterData.dropped = data.dropped;
         }
-        this._dataSlicer.pushBack(data.data, 0, undefined, data.overrun, data.timestamp - this._firstTimestamp/* this._timestamp */);
+        const relTimestamp = data.timestamp >= this._firstTimestamp ? data.timestamp - this._firstTimestamp : 0n;
+        this._dataSlicer.pushBack(data.data, 0, undefined, data.overrun, relTimestamp);
         while (this._dataSlicer.size() > 0) {
             const dataItem = this._dataSlicer.front();
             if (this._onData && dataItem) this._onData(dataItem.buffer, dataItem.overrun, dataItem.timestamp);
@@ -197,9 +225,33 @@ export class WebUsbSourceSink extends WebUsbDeviceControlBase {
 
     async onReceiveError(err: any) {
         if (this._in_stream > 0) --this._in_stream;
-        if (this._stream_started) {
-            console.error('WebUsbSourceSink.receiveData error:', err)
-            this.startDataPoll();
+        if (!this._stream_started) return;
+
+        ++this._consecutiveReceiveErrors;
+        console.error('WebUsbSourceSink.receiveData error:', err);
+        if (this._streamMeterData) ++this._streamMeterData.errors;
+        this._onError?.(err);
+
+        if (!this.hasOpenDevice || isFatalUsbError(err) || this._consecutiveReceiveErrors >= this._maxConsecutiveReceiveErrors) {
+            console.error(
+                `WebUsbSourceSink: stopping RX polling after ${this._consecutiveReceiveErrors} error(s)`
+            );
+            try {
+                await this.stopStream();
+            } catch {
+                // ignore stop errors when device is disconnected
+            }
+            return;
+        }
+
+        if (this._pollRetryTimer === undefined) {
+            const delayMs = Math.min(200, 10 * Math.pow(2, Math.min(this._consecutiveReceiveErrors - 1, 5)));
+            this._pollRetryTimer = setTimeout(() => {
+                this._pollRetryTimer = undefined;
+                if (this._stream_started && this.hasOpenDevice) {
+                    void this.startDataPoll();
+                }
+            }, delayMs);
         }
     }
 
@@ -212,8 +264,8 @@ export class WebUsbSourceSink extends WebUsbDeviceControlBase {
 
     onTransmitError(err: any) {
         if (this._stream_started) {
-            // console.error('WebUsbSourceSink.sendData error:', err)
             if (this._streamMeterData) ++this._streamMeterData.errors;
+            this._onError?.(err);
         }
     }
 }
@@ -221,10 +273,13 @@ export class WebUsbSourceSink extends WebUsbDeviceControlBase {
 export interface WebUsbSourceSinkParams extends WebUsbDeviceControlBaseParams {
     streamMeterData?: StreamMeter;
     onData?: (buf: SharedArrayBuffer, overrun: number, timestamp: bigint) => void;
+    onError?: (err: unknown) => void;
+    maxConsecutiveReceiveErrors?: number;
 }
 
 export const WebUsbSourceSinkInitialParams: WebUsbSourceSinkParams = {
     ...WebUsbDeviceControlBaseInitialParams,
     streamMeterData: undefined,
     onData: () => { },
+    onError: undefined,
 }

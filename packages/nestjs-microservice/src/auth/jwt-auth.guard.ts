@@ -2,6 +2,7 @@ import { Injectable, UnauthorizedException } from '@nestjs/common';
 import type { ExecutionContext } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { AuthService } from '@/auth/auth.service';
+import { extractJwtFromRequest } from '@/auth/jwt-extract';
 
 @Injectable()
 export class JwtAuthGuard extends AuthGuard('jwt') {
@@ -15,10 +16,7 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
         if (!ok) return false;
 
         const req = context.switchToHttp().getRequest();
-        const token = req.cookies?.jwt || (() => {
-            const a = req.headers?.authorization;
-            return typeof a === 'string' && a.startsWith('Bearer ') ? a.slice(7) : undefined;
-        })();
+        const token = extractJwtFromRequest(req);
 
         if (!token) throw new UnauthorizedException('No token');
 

@@ -8,6 +8,7 @@ lerna-debug.log*
 
 # Build outputs
 dist/
+dev-dist/
 build/
 packages/frontend-core/control/
 *.tsbuildinfo
@@ -15,13 +16,20 @@ packages/frontend-core/control/
 # Auto-generated sources (created during packages/frontend-core prebuild)
 packages/frontend-core/src/webusb/webUsbDevices.autogen.ts
 
-# Environment variables
+# Environment variables & local secrets (always keep .env.example)
 .env
-.env.local
-.env.development
-.env.development.local
-.env.test.local
-.env.production.local
+.env.*
+!.env.example
+
+# Runtime captures & local databases
+*.pcap
+*.pcapng
+*.db
+*.sqlite
+*.sqlite3
+osmoweb-tools/osmo/
+osmoweb-tools/scripts/osmo/
+osmoweb-tools/build*/
 
 # IDE and Editor files
 .vscode/

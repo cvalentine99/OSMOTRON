@@ -43,6 +43,9 @@ export class DataSlicer {
         if (!parms) return;
         this._datatype = parms.datatype;
         this._bufferLen = parms.buffersCount;
+        this._bufferHead = 0;
+        this._bufferTail = 0;
+        this._firstTimeStamp = undefined;
         this._buffer = this._bufferLen > 0 ? new Array<DataItem>(this._bufferLen) : [];
         this._sampleSize = getSampleByteLength(this._datatype);
         this._elementSize = getElementByteLength(this._datatype);
@@ -61,6 +64,10 @@ export class DataSlicer {
     clear() {
         this._bufferHead = 0;
         this._bufferTail = 0;
+        this._firstTimeStamp = undefined;
+        for (let i = 0; i < this._buffer.length; ++i) {
+            this._clearBuffer(i);
+        }
         this.onChangeSize();
     }
 
@@ -76,6 +83,7 @@ export class DataSlicer {
 
     pushBack(iqBuf: ArrayBufferLike, iqBufOffset: number, iqBufByteLength: number | undefined, overrun: number, timestamp: bigint) {
         if (debugDataSlicer) console.log('DataSlicer.pushBack: iqBuf =', iqBuf, ', iqBufOffset =', iqBufOffset, ', iqBufByteLength =', iqBufByteLength, ', overrun =', overrun, ', timestamp =', timestamp);
+        if (this._bufferLen === 0) return;
         const outItem = this._buffer[this._bufferTail]!;
         let outView = getDataView({ type: this._datatype, buffer: outItem.buffer });
         let inView = getDataView({ type: this._datatype, buffer: iqBuf, offset: iqBufOffset, length: iqBufByteLength !== undefined ? Math.ceil(iqBufByteLength / this._elementSize) : undefined });
@@ -98,7 +106,7 @@ export class DataSlicer {
                 if (debugDataSlicer) console.log('Timestamp is bad, were overruns');
                 const fillLen = Math.min(outBufFree, Math.max(0, Number(timestamp - ourTimestamp) * this._elementsPerSample));
                 // console.log('fill from =', outItem.bufferFilled, ', len =', fillLen);
-                outView.fill(0, outItem.bufferFilled, fillLen);
+                outView.fill(0, outItem.bufferFilled, outItem.bufferFilled + fillLen);
                 outItem.bufferFilled += fillLen;
                 outBufFree -= fillLen;
                 // console.log('1 outBufFree =', outBufFree)
@@ -118,9 +126,10 @@ export class DataSlicer {
                 this._bufferHead = (this._bufferHead + 1) % this._bufferLen;
             this._clearBuffer(this._bufferTail);
             if (inView.length > len) {
-                const offset = len * inView.BYTES_PER_ELEMENT
+                const offset = len * inView.BYTES_PER_ELEMENT;
+                const samplesCopied = this._elementsPerSample > 0 ? Math.floor(len / this._elementsPerSample) : 0;
                 this.pushBack(iqBuf, iqBufOffset + offset, iqBufByteLength !== undefined ? iqBufByteLength - offset : undefined,
-                    0, timestamp + BigInt(len >> 1));
+                    0, timestamp + BigInt(samplesCopied));
             }
             this.onChangeSize();
         }

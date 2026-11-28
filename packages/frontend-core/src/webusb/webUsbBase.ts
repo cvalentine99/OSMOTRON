@@ -6,7 +6,6 @@ import { RxManager } from './rxManager';
 import { DataType } from '@websdr/core/common';
 import { COMPLEX_FLOAT_SIZE, COMPLEX_INT16_SIZE } from '@websdr/core/common';
 import { bufferF32ToI16, bufferI16ToF32 } from '@websdr/core/transform';
-import { sleep } from '@websdr/core/utils';
 import { isDebugMode } from '@/common/debug';
 
 const debug_webusb = false;
@@ -110,6 +109,9 @@ export abstract class WebUsb extends EventTarget {
 
     /** Bound event handler for navigator.usb disconnect. */
     protected _onDisconnect: (this: USB, ev: USBConnectionEvent) => any;
+
+    /** Guard against re-entrant close/disconnect cleanup. */
+    protected _closing = false;
 
     //////////////////////////////////////////////////////////////////////////////////////////// 
     // Abstract methods that device-specific drivers must implement:
@@ -249,13 +251,14 @@ export abstract class WebUsb extends EventTarget {
      */
     async open(device?: USBDevice): Promise<boolean> {
         if (isDebugMode() || debug_webusb) console.log('WebUsbBase.open()')
-        navigator.usb.removeEventListener("connect", this._onConnect);
-        navigator.usb.removeEventListener("disconnect", this._onDisconnect);
-        navigator.usb.addEventListener("connect", this._onConnect);
-        navigator.usb.addEventListener("disconnect", this._onDisconnect);
+        const usb = typeof navigator !== 'undefined' ? navigator.usb : undefined;
+        usb?.removeEventListener("connect", this._onConnect);
+        usb?.removeEventListener("disconnect", this._onDisconnect);
+        usb?.addEventListener("connect", this._onConnect);
+        usb?.addEventListener("disconnect", this._onDisconnect);
         this.device = device;
-        if (!this.device) {
-            const devices = await navigator.usb.getDevices();
+        if (!this.device && usb) {
+            const devices = await usb.getDevices();
             if (isDebugMode() || debug_webusb) console.log('DEVICES', devices)
             for (let device of devices) {
                 if (isDebugMode() || debug_webusb) console.log('DEVICE', device, this.vid, this.pid)
@@ -287,17 +290,41 @@ export abstract class WebUsb extends EventTarget {
      * commands and release resources held by the control module.
      */
     async close() {
-        if (isDebugMode() || debug_webusb) console.log('WebUsbBase.close()')
-        navigator.usb.removeEventListener("connect", this._onConnect);
-        navigator.usb.removeEventListener("disconnect", this._onDisconnect);
-        this._commandQueue.clear();
-        this._txManager?.close();
-        this._rxManager?.stop();
-        this.module?._close_device(this.fd);
-        await sleep(1); //waiting to finish all requests //!!! TODO: need to check finishing of the all requests
-        this.fd = -1;
-        await this.device?.close();
-        this.device = undefined;
+        if (this._closing) return;
+        this._closing = true;
+        try {
+            if (isDebugMode() || debug_webusb) console.log('WebUsbBase.close()')
+            const usb = typeof navigator !== 'undefined' ? navigator.usb : undefined;
+            usb?.removeEventListener("connect", this._onConnect);
+            usb?.removeEventListener("disconnect", this._onDisconnect);
+            this._commandQueue.clear();
+            this._txManager?.close();
+            this._rxManager?.stop();
+            const fdToClose = this.fd;
+            this.fd = -1;
+            this.streamStatus = 'STOPPED';
+            if (fdToClose >= 0 && this.module) {
+                try {
+                    await this._commandQueue.enqueue(async () => {
+                        if (typeof this.module?.ccall === 'function') {
+                            await this.module.ccall('close_device', 'number', ['number'], [fdToClose], { async: true });
+                        } else if (typeof this.module?._close_device === 'function') {
+                            this.module._close_device(fdToClose);
+                        }
+                    });
+                } catch (err) {
+                    console.error('WebUsb.close: close_device failed:', err);
+                }
+            }
+            try {
+                await this.device?.close();
+            } catch {
+                // Ignore errors if the USB device was already physically disconnected
+            }
+            this.device = undefined;
+        } finally {
+            this._closing = false;
+        }
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////////
@@ -389,8 +416,9 @@ export abstract class WebUsb extends EventTarget {
         this._initTxManager();
         // create rx manager (warmup configured on open)
         this._rxManager = new RxManager(this.receiveDataFromDevice.bind(this), (data: DataView, samples: number, opts?: any) => this.decodeRxData(data, samples, opts), this.getRXPacketSize.bind(this), 0);
-        this._onConnect = this.onConnect.bind(this, navigator.usb);
-        this._onDisconnect = this.onDisconnect.bind(this, navigator.usb);
+        const usb = typeof navigator !== 'undefined' ? navigator.usb : undefined;
+        this._onConnect = this.onConnect.bind(this, usb as USB);
+        this._onDisconnect = this.onDisconnect.bind(this, usb as USB);
     }
 
     protected _initTxManager() {
@@ -467,7 +495,7 @@ export abstract class WebUsb extends EventTarget {
      * development or for vendor-specific debugging endpoints.
      */
     async sendDebugCommand(req: string): Promise<string> {
-        return this.sendDebugCommandToDevice(req);
+        return this._commandQueue.enqueue(() => this.sendDebugCommandToDevice(req));
     }
 
     /**
@@ -540,19 +568,36 @@ export abstract class WebUsb extends EventTarget {
      * simply logs in debug mode.
      */
     async onConnect(usb: USB, event: USBConnectionEvent) {
+        if (this.device && event?.device && event.device !== this.device) {
+            return;
+        }
         if (isDebugMode())
             console.log(`WebUsb: connection to device ${this.device?.vendorId}:${this.device?.productId} established`);
-        this.dispatchEvent(new Event('connect', event));
+        this.dispatchEvent(new CustomEvent('connect', { detail: { device: event?.device } }));
     }
 
     /**
-     * Navigator USB disconnect event handler. Default implementation
-     * logs the event; drivers should perform cleanup when appropriate.
+     * Navigator USB disconnect event handler. Filters by the owned device,
+     * stops streaming/queues, dispatches a disconnect event, and cleans up.
      */
     async onDisconnect(usb: USB, event: USBConnectionEvent) {
+        if (!this.device || (event?.device && event.device !== this.device)) {
+            return;
+        }
         if (isDebugMode())
             console.log(`WebUsb: connection to device ${this.device?.vendorId}:${this.device?.productId} has been closed`);
-        this.dispatchEvent(new Event('disconnect', event));
+        const disconnectedDevice = event?.device ?? this.device;
+        this.streamStatus = 'STOPPED';
+        this._rxManager?.stop();
+        this._txManager?.close();
+        this._commandQueue.clear();
+        this.dispatchEvent(new CustomEvent('disconnect', { detail: { device: disconnectedDevice } }));
+        const fd = this.fd;
+        if (fd >= 0 && globalThis.webUsbDeviceManager?.getDevice(fd) === this) {
+            await globalThis.webUsbDeviceManager.close(fd);
+        } else {
+            await this.close();
+        }
     }
 
     getStreamStatus(): StreamStatus {
