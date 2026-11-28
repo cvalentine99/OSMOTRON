@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
     AlertTriangle,
     ArrowLeft,
@@ -28,6 +28,14 @@ import type {
     AiSeverity,
     AiStatusResult,
 } from '@/services/aiCopilot';
+import { formatClockTime, formatFreqMhz, formatSampleRate } from '@/lib/telemetryFormat';
+import type {
+    CopilotActionExecutionRequest,
+    CopilotActionOutcome,
+    EvidenceAttachment,
+    OperatorSourceKey,
+    ReturnNavigationContext,
+} from '@/types/console';
 import {
     AMBER,
     BRIGHT,
@@ -50,26 +58,20 @@ const STORAGE_KEY_MODEL = 'osmoweb:ai-model';
 const props = defineProps<{
     rxGain: number;
     txGain: number;
-    captureSnapshot: () => string;
-    buildTelemetry: () => {
-        radio: Record<string, unknown>;
-        spectrum: Record<string, unknown>;
-        streamMeter: Record<string, unknown>;
-        recentLogs: string[];
-        osmoBtsStats: Record<string, unknown>;
-        xmass?: Record<string, unknown>;
-        coreOps?: Record<string, unknown>;
-        signaling?: Record<string, unknown>;
-        lte?: Record<string, unknown>;
-        usdrRfic?: Record<string, unknown>;
-    };
+    activeSourceKey: OperatorSourceKey;
+    activeSourceLabel: string;
+    activeSessionId: string | null;
+    activeSourceRxOnly: boolean;
+    returnContext: ReturnNavigationContext | null;
+    stagedEvidence: EvidenceAttachment | null;
+    captureEvidence: () => EvidenceAttachment;
+    executeAction: (req: CopilotActionExecutionRequest) => Promise<CopilotActionOutcome>;
 }>();
 
 const emit = defineEmits<{
-    (event: 'apply-rx-gain', value: number): void;
-    (event: 'apply-tx-gain', value: number): void;
     (event: 'status-change', status: AiStatusResult | null): void;
-    (event: 'navigate-deck'): void;
+    (event: 'return-to-origin'): void;
+    (event: 'analyzing-change', active: boolean): void;
 }>();
 
 interface InvestigationRecord {
@@ -77,9 +79,13 @@ interface InvestigationRecord {
     timestamp: string;
     preset: AiPresetMode;
     prompt: string;
-    snapshotUrl: string | null;
+    originSourceKey: OperatorSourceKey;
+    originSourceLabel: string;
+    originSessionId: string | null;
+    originRxOnly: boolean;
+    evidence: EvidenceAttachment;
     result: AiAnalysisResult;
-    actionStates: Record<string, 'pending' | 'applied' | 'dismissed'>;
+    actionOutcomes: Record<string, CopilotActionOutcome>;
 }
 
 const apiUrlOverride = ref(globalThis.localStorage?.getItem(STORAGE_KEY_URL) ?? '');
@@ -92,24 +98,48 @@ const selectedPreset = ref<AiPresetMode>('rf-health');
 const deepThinking = ref(false);
 const customPrompt = ref('');
 const attachSnapshot = ref(true);
-const stagedSnapshotUrl = ref<string | null>(null);
+const localStagedEvidence = ref<EvidenceAttachment | null>(props.stagedEvidence ?? null);
 const analyzing = ref(false);
 const analyzeElapsedSec = ref(0);
 let elapsedTimer: ReturnType<typeof setInterval> | undefined;
 const analyzeError = ref<string | null>(null);
-const appliedNotice = ref<string | null>(null);
+const actionBanner = ref<CopilotActionOutcome | null>(null);
 const records = ref<InvestigationRecord[]>([]);
 const activeRecordId = ref<string | null>(null);
+
+watch(
+    () => props.stagedEvidence,
+    (next) => {
+        // Accept newly pushed staged evidence only when explicitly updated from parent
+        if (next && (!localStagedEvidence.value || next.id !== localStagedEvidence.value.id)) {
+            localStagedEvidence.value = next;
+            attachSnapshot.value = Boolean(next.imageDataUrl);
+        }
+    },
+);
+
+watch(analyzing, (v) => emit('analyzing-change', v));
 
 const activeRecord = computed(() =>
     records.value.find((r) => r.id === activeRecordId.value) ?? records.value[0] ?? null,
 );
 
+const visibleEvidence = computed<EvidenceAttachment | null>(
+    () => localStagedEvidence.value ?? activeRecord.value?.evidence ?? null,
+);
+
+const returnButtonLabel = computed(() => {
+    if (props.returnContext) {
+        return `Return to ${props.returnContext.workspaceLabel}`;
+    }
+    return 'Return to Overview';
+});
+
 const presets: Array<{ id: AiPresetMode; label: string; desc: string }> = [
-    { id: 'rf-health', label: 'RF & Gain Audit', desc: 'Triage carrier, SNR, clipping & USB health' },
+    { id: 'rf-health', label: 'RF & Gain Audit', desc: 'Triage carrier, SNR, clipping & link health' },
     { id: 'gain-tuning', label: 'Gain Staging', desc: 'Recommend clamped RX/TX gain adjustments' },
     { id: 'spur-check', label: 'Spur & LO Check', desc: 'Inspect DC spike, IMD3 & adjacent spurs' },
-    { id: 'session-rca', label: '1M Session RCA', desc: 'Correlate Osmo-BTS logs, stats & waterfall' },
+    { id: 'session-rca', label: '1M Session RCA', desc: 'Correlate logs, counters & waterfall' },
 ];
 
 function severityColor(sev: AiSeverity): string {
@@ -120,6 +150,41 @@ function severityColor(sev: AiSeverity): string {
         case 'nominal': return GREEN;
         default: return CYAN;
     }
+}
+
+function outcomeColor(statusVal: CopilotActionOutcome['status']): string {
+    switch (statusVal) {
+        case 'verified': return GREEN;
+        case 'acknowledged': return CYAN;
+        case 'readback_mismatch': return AMBER;
+        case 'rejected': return RED;
+        case 'timed_out': return ORANGE;
+        case 'pending': return PURPLE;
+        default: return MUTED;
+    }
+}
+
+function outcomeLabel(statusVal: CopilotActionOutcome['status']): string {
+    switch (statusVal) {
+        case 'verified': return 'VERIFIED BY READBACK';
+        case 'acknowledged': return 'ACKNOWLEDGED · UNVERIFIED';
+        case 'readback_mismatch': return 'READBACK MISMATCH';
+        case 'rejected': return 'REJECTED';
+        case 'timed_out': return 'TIMED OUT · AMBIGUOUS';
+        case 'pending': return 'PENDING...';
+        case 'dismissed': return 'DISMISSED';
+        default: return 'AWAITING APPROVAL';
+    }
+}
+
+function actionBlockerForRecord(record: InvestigationRecord, action: AiRecommendedAction): string | null {
+    if (record.originSourceKey !== props.activeSourceKey || record.originSessionId !== props.activeSessionId) {
+        return `Session/source changed (${record.originSourceLabel} → ${props.activeSourceLabel}) — recommendation locked to originating session`;
+    }
+    if (action.kind === 'set_tx_gain' && (record.originRxOnly || props.activeSourceRxOnly)) {
+        return 'Blocked: Passive RX source is strictly RX-only';
+    }
+    return null;
 }
 
 async function checkEndpointStatus() {
@@ -162,17 +227,18 @@ function saveConfig() {
     void checkEndpointStatus();
 }
 
-function stageNewSnapshot(dataUrl?: string) {
-    const captured = dataUrl ?? props.captureSnapshot();
-    stagedSnapshotUrl.value = captured || null;
-    attachSnapshot.value = Boolean(captured);
+function stageNewEvidence(evidenceOverride?: EvidenceAttachment) {
+    const frozen = evidenceOverride ?? props.captureEvidence();
+    localStagedEvidence.value = frozen;
+    attachSnapshot.value = Boolean(frozen.imageDataUrl);
+    return frozen;
 }
 
-async function runAnalysis(opts?: { snapshotOverride?: string; presetOverride?: AiPresetMode }) {
+async function runAnalysis(opts?: { evidenceOverride?: EvidenceAttachment; presetOverride?: AiPresetMode }) {
     if (analyzing.value) return;
     analyzing.value = true;
     analyzeError.value = null;
-    appliedNotice.value = null;
+    actionBanner.value = null;
     analyzeElapsedSec.value = 0;
     const t0 = Date.now();
     if (elapsedTimer !== undefined) clearInterval(elapsedTimer);
@@ -181,46 +247,58 @@ async function runAnalysis(opts?: { snapshotOverride?: string; presetOverride?: 
     }, 100);
 
     const preset = opts?.presetOverride ?? selectedPreset.value;
-    let snapshotToSend: string | null = null;
-    if (opts?.snapshotOverride) {
-        snapshotToSend = opts.snapshotOverride;
-        stagedSnapshotUrl.value = opts.snapshotOverride;
-    } else if (attachSnapshot.value) {
-        snapshotToSend = stagedSnapshotUrl.value || props.captureSnapshot() || null;
-        stagedSnapshotUrl.value = snapshotToSend;
-    }
+    // Always bind to an immutable frozen EvidenceAttachment captured BEFORE network dispatch
+    const frozenEvidence = opts?.evidenceOverride
+        ? opts.evidenceOverride
+        : (localStagedEvidence.value ?? stageNewEvidence());
+    localStagedEvidence.value = frozenEvidence;
 
-    const telemetry = props.buildTelemetry();
-    const history = records.value.slice(0, 4).reverse().flatMap((rec) => [
-        { role: 'user' as const, content: `[${rec.preset}] ${rec.prompt}` },
-        { role: 'assistant' as const, content: JSON.stringify(rec.result.triage) },
-    ]);
+    const imageToSend = attachSnapshot.value ? (frozenEvidence.imageDataUrl ?? undefined) : undefined;
+    const promptText = customPrompt.value.trim();
+
+    // Scoped history: include only prior records from the SAME source & session
+    const history = records.value
+        .filter((r) => r.originSourceKey === frozenEvidence.originSourceKey && r.originSessionId === frozenEvidence.originSessionId)
+        .slice(0, 4)
+        .reverse()
+        .flatMap((rec) => [
+            { role: 'user' as const, content: `[${rec.preset}] ${rec.prompt}` },
+            { role: 'assistant' as const, content: JSON.stringify(rec.result.triage) },
+        ]);
 
     try {
         const result = await analyzeRfWithAi({
             apiUrl: apiUrlOverride.value.trim() || undefined,
             model: modelOverride.value.trim() || undefined,
-            preset: customPrompt.value.trim() ? 'custom' : preset,
-            prompt: customPrompt.value.trim() || undefined,
+            preset: promptText ? 'custom' : preset,
+            prompt: promptText || undefined,
             deepThinking: deepThinking.value,
-            waterfallImageBase64: snapshotToSend ?? undefined,
-            telemetry,
+            waterfallImageBase64: imageToSend,
+            telemetry: frozenEvidence.telemetry,
             history,
         });
 
-        const actionStates: Record<string, 'pending' | 'applied' | 'dismissed'> = {};
+        const actionOutcomes: Record<string, CopilotActionOutcome> = {};
         for (const act of result.recommendedActions) {
-            actionStates[act.id] = 'pending';
+            actionOutcomes[act.id] = {
+                status: 'idle',
+                message: 'Awaiting explicit operator approval',
+                timestampMs: Date.now(),
+            };
         }
 
         const record: InvestigationRecord = {
             id: `inv-${Date.now()}`,
             timestamp: new Date().toLocaleTimeString(),
-            preset: customPrompt.value.trim() ? 'custom' : preset,
-            prompt: customPrompt.value.trim() || presets.find((p) => p.id === preset)?.label || preset,
-            snapshotUrl: snapshotToSend,
+            preset: promptText ? 'custom' : preset,
+            prompt: promptText || presets.find((p) => p.id === preset)?.label || preset,
+            originSourceKey: frozenEvidence.originSourceKey,
+            originSourceLabel: frozenEvidence.originSourceLabel,
+            originSessionId: frozenEvidence.originSessionId,
+            originRxOnly: frozenEvidence.originRxOnly,
+            evidence: frozenEvidence,
             result,
-            actionStates,
+            actionOutcomes,
         };
 
         records.value = [record, ...records.value].slice(0, 8);
@@ -237,34 +315,57 @@ async function runAnalysis(opts?: { snapshotOverride?: string; presetOverride?: 
     }
 }
 
-function approveAction(record: InvestigationRecord, action: AiRecommendedAction) {
-    if (action.kind === 'set_rx_gain' && typeof action.params?.rxGainDb === 'number') {
-        emit('apply-rx-gain', action.params.rxGainDb);
-        appliedNotice.value = `Applied uSDR RX Gain → ${action.params.rxGainDb} dB`;
-    } else if (action.kind === 'set_tx_gain' && typeof action.params?.txGainDb === 'number') {
-        emit('apply-tx-gain', action.params.txGainDb);
-        appliedNotice.value = `Applied uSDR TX Gain → ${action.params.txGainDb} dB`;
+async function approveAction(record: InvestigationRecord, action: AiRecommendedAction) {
+    const blocker = actionBlockerForRecord(record, action);
+    if (blocker) {
+        const rejected: CopilotActionOutcome = {
+            status: 'rejected',
+            message: blocker,
+            timestampMs: Date.now(),
+        };
+        record.actionOutcomes[action.id] = rejected;
+        actionBanner.value = rejected;
+        return;
     }
-    record.actionStates[action.id] = 'applied';
+
+    const current = record.actionOutcomes[action.id];
+    if (current?.status === 'pending') return;
+
+    record.actionOutcomes[action.id] = {
+        status: 'pending',
+        message: 'Executing authorized change and awaiting readback...',
+        timestampMs: Date.now(),
+    };
+
+    const outcome = await props.executeAction({
+        recordId: record.id,
+        action,
+        originSourceKey: record.originSourceKey,
+        originSessionId: record.originSessionId,
+    });
+    record.actionOutcomes[action.id] = outcome;
+    actionBanner.value = outcome;
 }
 
 function dismissAction(record: InvestigationRecord, action: AiRecommendedAction) {
-    record.actionStates[action.id] = 'dismissed';
+    record.actionOutcomes[action.id] = {
+        status: 'dismissed',
+        message: 'Dismissed by operator',
+        timestampMs: Date.now(),
+    };
 }
 
 defineExpose({
-    triggerSnapAnalysis(imageDataUrl: string) {
+    triggerSnapAnalysis(evidence: EvidenceAttachment) {
         if (analyzing.value) return;
-        stageNewSnapshot(imageDataUrl);
-        void runAnalysis({ snapshotOverride: imageDataUrl, presetOverride: 'rf-health' });
+        stageNewEvidence(evidence);
+        void runAnalysis({ evidenceOverride: evidence, presetOverride: 'rf-health' });
     },
-    triggerCustomAnalysis(promptText: string, imageDataUrl?: string) {
+    triggerCustomAnalysis(promptText: string, evidence?: EvidenceAttachment) {
         if (analyzing.value) return;
         customPrompt.value = promptText;
-        if (imageDataUrl) {
-            stageNewSnapshot(imageDataUrl);
-        }
-        void runAnalysis({ snapshotOverride: imageDataUrl, presetOverride: 'custom' });
+        const frozen = evidence ? stageNewEvidence(evidence) : stageNewEvidence();
+        void runAnalysis({ evidenceOverride: frozen, presetOverride: 'custom' });
     },
 });
 
@@ -281,8 +382,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-    <div class="space-y-4">
-        <!-- Connection & Endpoint Bar -->
+    <div data-testid="copilot-root" class="space-y-4">
+        <!-- Connection, Context Return & Endpoint Bar -->
         <section class="glass-card gold-accent-top p-5 space-y-4" aria-label="Local Nemotron VL Copilot configuration">
             <div class="flex flex-wrap items-center justify-between gap-3">
                 <div class="flex items-center gap-3">
@@ -308,7 +409,7 @@ onBeforeUnmount(() => {
                                 {{ status?.reachable ? 'ENDPOINT ONLINE' : 'ENDPOINT STANDBY' }}
                             </span>
                             <span class="status-pill font-mono" :style="tintStyle(PURPLE, 12, 26)">
-                                1M CONTEXT · LOCAL AIR-GAP
+                                ADVISORY ONLY · HUMAN APPROVAL
                             </span>
                         </div>
                         <p class="text-[11px] font-mono mt-0.5" :style="{ color: MUTED }">
@@ -316,19 +417,23 @@ onBeforeUnmount(() => {
                             <template v-if="status?.model || modelOverride">
                                 · <span :style="{ color: CYAN }">{{ status?.model || modelOverride }}</span>
                             </template>
+                            <template v-if="returnContext">
+                                · Origin: <strong :style="{ color: GOLD }">{{ returnContext.workspaceLabel }} / {{ returnContext.sourceLabel }}</strong>
+                            </template>
                         </p>
                     </div>
                 </div>
 
-                <div class="flex items-center gap-2">
+                <div class="flex flex-wrap items-center gap-2">
                     <button
+                        data-testid="copilot-return-btn"
                         type="button"
-                        class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-mono font-semibold transition-colors"
-                        :style="{ background: SD, border: '1px solid oklch(1 0 0 / 10%)', color: SECONDARY_INK }"
-                        @click="emit('navigate-deck')"
+                        class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-[11px] font-mono font-semibold transition-colors"
+                        :style="tintStyle(GOLD, 12, 28)"
+                        @click="emit('return-to-origin')"
                     >
                         <ArrowLeft class="w-3.5 h-3.5" />
-                        Control Deck
+                        {{ returnButtonLabel }}
                     </button>
                     <button
                         type="button"
@@ -357,10 +462,11 @@ onBeforeUnmount(() => {
             <!-- Collapsible Local Endpoint Override Form -->
             <div v-if="showConfig" class="recessed-well p-4 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
                 <div class="md:col-span-5 space-y-1">
-                    <label class="text-[10px] font-semibold uppercase tracking-widest" :style="{ color: MUTED }">
+                    <label for="ai-api-url-input" class="text-[10px] font-semibold uppercase tracking-widest" :style="{ color: MUTED }">
                         OpenAI-Compatible Base URL (Loopback / LAN)
                     </label>
                     <input
+                        id="ai-api-url-input"
                         v-model="apiUrlOverride"
                         type="text"
                         placeholder="http://127.0.0.1:8000/v1"
@@ -368,10 +474,11 @@ onBeforeUnmount(() => {
                     />
                 </div>
                 <div class="md:col-span-5 space-y-1">
-                    <label class="text-[10px] font-semibold uppercase tracking-widest" :style="{ color: MUTED }">
+                    <label for="ai-model-id-input" class="text-[10px] font-semibold uppercase tracking-widest" :style="{ color: MUTED }">
                         Model ID (leave blank to auto-detect from /models)
                     </label>
                     <input
+                        id="ai-model-id-input"
                         v-model="modelOverride"
                         type="text"
                         list="available-ai-models"
@@ -427,6 +534,7 @@ onBeforeUnmount(() => {
                     <input
                         v-model="customPrompt"
                         type="text"
+                        aria-label="Custom RF analysis question"
                         placeholder="Optional custom RF / cellular question (or leave blank to run selected preset)..."
                         class="runtime-field flex-1 rounded px-3 py-2 text-xs font-mono"
                         @keydown.enter="runAnalysis()"
@@ -435,10 +543,10 @@ onBeforeUnmount(() => {
                         type="button"
                         class="inline-flex items-center justify-center gap-1.5 rounded px-3 py-2 text-[11px] font-mono font-semibold shrink-0"
                         :style="{ background: SD, border: '1px solid oklch(1 0 0 / 10%)', color: SECONDARY_INK }"
-                        @click="stageNewSnapshot()"
+                        @click="stageNewEvidence()"
                     >
                         <Camera class="w-3.5 h-3.5" />
-                        Capture Frame
+                        Capture Current Frame
                     </button>
                     <button
                         type="button"
@@ -461,7 +569,7 @@ onBeforeUnmount(() => {
                                 type="checkbox"
                                 class="h-3.5 w-3.5 rounded accent-purple-400"
                             />
-                            <span>Attach live Spectrum + Waterfall PNG</span>
+                            <span>Attach frozen Spectrum + Waterfall PNG</span>
                         </label>
                         <div
                             class="inline-flex rounded p-0.5"
@@ -471,7 +579,7 @@ onBeforeUnmount(() => {
                                 type="button"
                                 class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono font-semibold transition-colors"
                                 :style="!deepThinking ? tintStyle(CYAN, 14, 30) : { color: MUTED }"
-                                title="Fast structured JSON mode (~1-3s)"
+                                title="Fast structured JSON mode"
                                 @click="deepThinking = false"
                             >
                                 <Zap class="w-3 h-3" />
@@ -481,7 +589,7 @@ onBeforeUnmount(() => {
                                 type="button"
                                 class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono font-semibold transition-colors"
                                 :style="deepThinking ? tintStyle(PURPLE, 14, 32) : { color: MUTED }"
-                                title="Extended chain-of-thought reasoning for deep session RCA"
+                                title="Extended chain-of-thought reasoning"
                                 @click="deepThinking = true"
                             >
                                 <Brain class="w-3 h-3" />
@@ -491,7 +599,7 @@ onBeforeUnmount(() => {
                     </div>
                     <span class="font-mono text-[10px]" :style="{ color: GREEN }">
                         <ShieldCheck class="w-3 h-3 inline mr-1" />
-                        Sanitized prompts · Clamped gains · Human approval required
+                        Redacted identifiers · Clamped gains · Verified readback
                     </span>
                 </div>
             </div>
@@ -506,7 +614,7 @@ onBeforeUnmount(() => {
                     <Loader2 class="w-4 h-4 animate-spin shrink-0" />
                     <span>
                         Running {{ deepThinking ? 'Deep Think' : 'Fast VL' }} multimodal analysis on
-                        <strong>{{ status?.model || 'Nemotron 3.5 Super VL' }}</strong>...
+                        <strong>{{ status?.model || 'Nemotron 3.5 Super VL' }}</strong> (evidence frozen at capture)...
                     </span>
                 </div>
                 <span class="tabular-nums font-bold" :style="{ color: GOLD }">
@@ -514,42 +622,43 @@ onBeforeUnmount(() => {
                 </span>
             </div>
 
-            <!-- Applied Action Confirmation Toast -->
+            <!-- Action Outcome Banner -->
             <div
-                v-if="appliedNotice"
+                v-if="actionBanner"
                 class="rounded-md px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs font-mono"
-                :style="tintStyle(GREEN, 12, 30)"
+                :style="tintStyle(outcomeColor(actionBanner.status), 12, 30)"
             >
                 <span class="flex items-center gap-2">
                     <CheckCircle2 class="w-4 h-4 shrink-0" />
-                    <span>{{ appliedNotice }}</span>
+                    <span><strong>{{ outcomeLabel(actionBanner.status) }}:</strong> {{ actionBanner.message }}</span>
                 </span>
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-2 shrink-0">
                     <button
                         type="button"
                         class="underline text-[11px]"
                         :style="{ color: BRIGHT }"
-                        @click="emit('navigate-deck')"
+                        @click="emit('return-to-origin')"
                     >
-                        View on Control Deck
+                        {{ returnButtonLabel }}
                     </button>
-                    <button type="button" class="p-0.5" @click="appliedNotice = null">
+                    <button type="button" class="p-0.5" aria-label="Dismiss action notice" @click="actionBanner = null">
                         <X class="w-3.5 h-3.5" />
                     </button>
                 </div>
             </div>
 
-            <!-- Error Banner -->
+            <!-- Full Error Banner (evidence stays accessible below!) -->
             <div
                 v-if="analyzeError"
-                class="rounded-md px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs font-mono"
+                class="rounded-md px-3.5 py-2.5 flex items-start justify-between gap-2 text-xs font-mono"
+                role="alert"
                 :style="tintStyle(RED, 12, 30)"
             >
-                <span class="flex items-center gap-2 min-w-0">
-                    <AlertTriangle class="w-4 h-4 shrink-0" />
-                    <span class="truncate">{{ analyzeError }}</span>
+                <span class="flex items-start gap-2 min-w-0">
+                    <AlertTriangle class="w-4 h-4 shrink-0 mt-0.5" />
+                    <span class="break-words">{{ analyzeError }}</span>
                 </span>
-                <button type="button" class="p-0.5" @click="analyzeError = null">
+                <button type="button" class="p-0.5 shrink-0" aria-label="Dismiss AI analysis error" @click="analyzeError = null">
                     <X class="w-3.5 h-3.5" />
                 </button>
             </div>
@@ -557,7 +666,7 @@ onBeforeUnmount(() => {
 
         <!-- Structured Triage -> Correlation -> Hypothesis Investigation Panel -->
         <div v-if="activeRecord" class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-            <!-- Left 8-Col: Triage, Visual Findings, Correlations, Hypotheses -->
+            <!-- Left 8-Col -->
             <div class="lg:col-span-8 space-y-4">
                 <section class="glass-card gold-accent-top p-5 space-y-4">
                     <div class="flex flex-wrap items-center justify-between gap-2">
@@ -581,7 +690,6 @@ onBeforeUnmount(() => {
                         </div>
                     </div>
 
-                    <!-- Triage Summary -->
                     <div class="recessed-well p-3.5 space-y-2">
                         <div class="text-[10px] font-semibold uppercase tracking-widest" :style="{ color: GOLD }">
                             Stage 01 · Triage Assessment
@@ -600,7 +708,7 @@ onBeforeUnmount(() => {
                             </div>
                             <div class="rounded p-2.5" style="background: oklch(0.08 0.005 260); border-left: 3px solid oklch(0.769 0.108 85.805)">
                                 <div class="text-[9.5px] uppercase tracking-wider font-semibold" :style="{ color: GOLD }">
-                                    Transport &amp; Osmocom Health
+                                    Transport &amp; Link Health
                                 </div>
                                 <div class="mt-1 leading-relaxed" :style="{ color: SECONDARY_INK }">
                                     {{ activeRecord.result.triage.transportHealth }}
@@ -609,7 +717,6 @@ onBeforeUnmount(() => {
                         </div>
                     </div>
 
-                    <!-- Visual Spectrum Findings -->
                     <div v-if="activeRecord.result.visualFindings.length > 0" class="space-y-2">
                         <div class="text-[10px] font-semibold uppercase tracking-widest" :style="{ color: CYAN }">
                             Stage 02 · Multimodal Visual Findings
@@ -635,7 +742,6 @@ onBeforeUnmount(() => {
                         </div>
                     </div>
 
-                    <!-- Cross-Layer Correlations -->
                     <div v-if="activeRecord.result.correlations.length > 0" class="space-y-1.5">
                         <div class="text-[10px] font-semibold uppercase tracking-widest" :style="{ color: GOLD }">
                             Cross-Layer Correlations
@@ -651,7 +757,6 @@ onBeforeUnmount(() => {
                         </ul>
                     </div>
 
-                    <!-- Hypotheses (PURPLE AI Lane) -->
                     <div v-if="activeRecord.result.hypotheses.length > 0" class="space-y-2">
                         <div class="text-[10px] font-semibold uppercase tracking-widest" :style="{ color: PURPLE }">
                             Stage 03 · Ranked Hypotheses
@@ -690,7 +795,6 @@ onBeforeUnmount(() => {
                         </div>
                     </div>
 
-                    <!-- Collapsible Model Reasoning Trace (when Deep Think enabled) -->
                     <details
                         v-if="activeRecord.result.reasoningTrace"
                         class="recessed-well overflow-hidden"
@@ -707,7 +811,6 @@ onBeforeUnmount(() => {
                         >{{ activeRecord.result.reasoningTrace }}</pre>
                     </details>
 
-                    <!-- Raw Fallback (if model returned prose) -->
                     <pre
                         v-if="activeRecord.result.rawFallbackText"
                         class="recessed-well p-3 text-[11px] font-mono whitespace-pre-wrap overflow-x-auto"
@@ -716,9 +819,8 @@ onBeforeUnmount(() => {
                 </section>
             </div>
 
-            <!-- Right 4-Col: Attached Waterfall Frame + Human-Approved Action Cards + History -->
+            <!-- Right 4-Col: Actions + Frozen Evidence Provenance + History -->
             <div class="lg:col-span-4 space-y-4">
-                <!-- Human-in-the-Loop Action Proposals -->
                 <section class="glass-card gold-accent-top p-4 space-y-3">
                     <div class="flex items-center justify-between">
                         <h3 class="text-xs font-semibold uppercase tracking-wider" :style="{ color: BRIGHT }">
@@ -763,18 +865,32 @@ onBeforeUnmount(() => {
 
                         <div
                             v-if="act.kind === 'set_rx_gain' || act.kind === 'set_tx_gain'"
-                            class="flex items-center gap-2 pt-1"
+                            class="space-y-1.5 pt-1"
                         >
-                            <template v-if="activeRecord.actionStates[act.id] === 'pending'">
+                            <div
+                                v-if="actionBlockerForRecord(activeRecord, act)"
+                                class="text-[10px] font-mono"
+                                :style="{ color: AMBER }"
+                            >
+                                {{ actionBlockerForRecord(activeRecord, act) }}
+                            </div>
+
+                            <div
+                                v-if="!activeRecord.actionOutcomes[act.id] || activeRecord.actionOutcomes[act.id]?.status === 'idle'"
+                                class="flex items-center gap-2"
+                            >
                                 <button
+                                    :data-testid="`approve-action-${act.id}`"
                                     type="button"
                                     class="runtime-button flex-1 inline-flex items-center justify-center gap-1.5 rounded px-2.5 py-1 text-[10.5px] font-semibold"
+                                    :disabled="Boolean(actionBlockerForRecord(activeRecord, act))"
                                     @click="approveAction(activeRecord, act)"
                                 >
                                     <CheckCircle2 class="w-3.5 h-3.5" />
                                     Approve &amp; Apply
                                 </button>
                                 <button
+                                    :data-testid="`dismiss-action-${act.id}`"
                                     type="button"
                                     class="px-2.5 py-1 rounded text-[10.5px] font-mono"
                                     :style="{ background: 'oklch(0.1 0.005 260)', border: '1px solid oklch(1 0 0 / 10%)', color: MUTED }"
@@ -782,41 +898,61 @@ onBeforeUnmount(() => {
                                 >
                                     Dismiss
                                 </button>
-                            </template>
-                            <span
-                                v-else-if="activeRecord.actionStates[act.id] === 'applied'"
-                                class="status-pill font-mono"
-                                :style="tintStyle(GREEN, 12, 28)"
-                            >
-                                <Check class="w-3 h-3" /> APPLIED
-                            </span>
-                            <span
-                                v-else
-                                class="status-pill font-mono"
-                                :style="tintStyle(MUTED, 10, 24)"
-                            >
-                                DISMISSED
-                            </span>
+                            </div>
+
+                            <div v-else class="space-y-1">
+                                <span
+                                    class="status-pill font-mono"
+                                    :style="tintStyle(outcomeColor(activeRecord.actionOutcomes[act.id]!.status), 12, 28)"
+                                >
+                                    {{ outcomeLabel(activeRecord.actionOutcomes[act.id]!.status) }}
+                                </span>
+                                <div class="text-[10px] font-mono" :style="{ color: SECONDARY_INK }">
+                                    {{ activeRecord.actionOutcomes[act.id]!.message }}
+                                </div>
+                            </div>
                         </div>
                     </div>
                 </section>
 
-                <!-- Captured Waterfall Vision Input Preview -->
-                <section v-if="activeRecord.snapshotUrl" class="glass-card gold-accent-top p-4 space-y-2.5">
-                    <div class="flex items-center justify-between">
+                <!-- Immutable Captured Evidence Card -->
+                <section class="glass-card gold-accent-top p-4 space-y-2.5">
+                    <div class="flex items-center justify-between gap-2">
                         <h3 class="text-xs font-semibold uppercase tracking-wider" :style="{ color: BRIGHT }">
-                            Vision Input Frame
+                            Captured Evidence (Frozen)
                         </h3>
                         <span class="status-pill font-mono" :style="tintStyle(CYAN, 10, 25)">
-                            PNG ATTACHED
+                            {{ activeRecord.evidence.displayStatusAtCapture.toUpperCase() }}
                         </span>
                     </div>
                     <img
-                        :src="activeRecord.snapshotUrl"
+                        v-if="activeRecord.evidence.imageDataUrl"
+                        data-testid="copilot-evidence-img"
+                        :src="activeRecord.evidence.imageDataUrl"
                         alt="Captured spectrum and waterfall frame sent to Nemotron VL"
                         class="w-full rounded border"
                         style="border-color: oklch(1 0 0 / 10%)"
                     />
+                    <dl class="runtime-evidence-facts">
+                        <dt>Origin Source</dt>
+                        <dd>{{ activeRecord.evidence.originSourceLabel }} ({{ activeRecord.evidence.originDeviceIdentity || 'Unavailable' }})</dd>
+                        <dt>Center / Rate</dt>
+                        <dd>
+                            {{ activeRecord.evidence.capturedFrame
+                                ? `${formatFreqMhz(activeRecord.evidence.capturedFrame.centerFreqHz)} · ${formatSampleRate(activeRecord.evidence.capturedFrame.sampleRateHz)}`
+                                : 'No spectrum frame' }}
+                        </dd>
+                        <dt>Direction / Acq</dt>
+                        <dd>
+                            {{ activeRecord.evidence.capturedFrame
+                                ? `${activeRecord.evidence.capturedFrame.direction} · Acq ${formatClockTime(activeRecord.evidence.capturedFrame.acquisitionTimestampMs)} · Rx ${formatClockTime(activeRecord.evidence.capturedFrame.uiReceiptTimestampMs)}`
+                                : `Captured ${formatClockTime(activeRecord.evidence.capturedAtMs)}` }}
+                        </dd>
+                        <dt>Redaction</dt>
+                        <dd>
+                            {{ activeRecord.evidence.redactionReport.redactedCount }} redacted / {{ activeRecord.evidence.redactionReport.strippedRawPayloads }} raw payload stripped
+                        </dd>
+                    </dl>
                 </section>
 
                 <!-- Session History -->
@@ -836,38 +972,57 @@ onBeforeUnmount(() => {
                             @click="activeRecordId = rec.id"
                         >
                             <span class="truncate font-medium">{{ rec.prompt }}</span>
-                            <span class="font-mono text-[9.5px] shrink-0" :style="{ color: MUTED }">{{ rec.timestamp }}</span>
+                            <span class="font-mono text-[9.5px] shrink-0" :style="{ color: MUTED }">{{ rec.originSourceLabel }}</span>
                         </button>
                     </div>
                 </section>
             </div>
         </div>
 
-        <!-- Empty / Staged Preview State -->
-        <section v-else class="glass-card gold-accent-top p-6">
-            <div class="grid grid-cols-1 md:grid-cols-12 gap-5 items-center">
-                <div class="md:col-span-7 space-y-2">
+        <!-- Staged Evidence Preview (remains accessible even when AI endpoint fails!) -->
+        <section v-else class="glass-card gold-accent-top p-5">
+            <div class="grid grid-cols-1 md:grid-cols-12 gap-5 items-start">
+                <div class="md:col-span-7 space-y-2.5">
                     <div class="flex items-center gap-2 text-xs font-mono" :style="{ color: PURPLE }">
                         <Cpu class="w-4 h-4" />
-                        <span>READY FOR MULTIMODAL RF INSPECTION</span>
+                        <span>IMMUTABLE CAPTURED EVIDENCE CONTEXT</span>
                     </div>
                     <p class="text-xs leading-relaxed" :style="{ color: SECONDARY_INK }">
-                        Click <strong :style="{ color: BRIGHT }">Snap &amp; Analyze (VL)</strong> on the live Spectrum &amp; Waterfall panel
-                        — or select a preset above and click <strong :style="{ color: PURPLE }">Run VL Analysis</strong> — to inspect your
-                        Wavelet uSDR RF spectrum, detect clipping/spurs/LO leakage, correlate Osmo-BTS logs &amp; StreamMeter counters, and
-                        receive human-approved gain recommendations from your local <strong :style="{ color: BRIGHT }">Nemotron 3.5 Super VL 120B</strong>.
+                        Select a preset or ask a question above to analyze the frozen spectrum snapshot and redacted telemetry with local
+                        <strong :style="{ color: BRIGHT }">Nemotron 3.5 Super VL</strong>. If the AI endpoint is offline or unreachable, your captured evidence and provenance stay preserved here and you can return directly to your originating workspace.
                     </p>
+                    <dl v-if="visibleEvidence" class="runtime-evidence-facts recessed-well p-3">
+                        <dt>Origin Workspace</dt>
+                        <dd>{{ visibleEvidence.originWorkspace.toUpperCase() }} · {{ visibleEvidence.originSourceLabel }}</dd>
+                        <dt>Device Identity</dt>
+                        <dd>{{ visibleEvidence.originDeviceIdentity || 'Unavailable' }}</dd>
+                        <dt>Spectrum Frame</dt>
+                        <dd>
+                            {{ visibleEvidence.capturedFrame
+                                ? `${visibleEvidence.capturedFrame.direction} · ${formatFreqMhz(visibleEvidence.capturedFrame.centerFreqHz)} · ${formatSampleRate(visibleEvidence.capturedFrame.sampleRateHz)}`
+                                : 'No spectrum frame captured' }}
+                        </dd>
+                        <dt>Acq / Rx Time</dt>
+                        <dd>
+                            {{ visibleEvidence.capturedFrame
+                                ? `${formatClockTime(visibleEvidence.capturedFrame.acquisitionTimestampMs)} / ${formatClockTime(visibleEvidence.capturedFrame.uiReceiptTimestampMs)}`
+                                : formatClockTime(visibleEvidence.capturedAtMs) }}
+                        </dd>
+                        <dt>Redaction Guard</dt>
+                        <dd>{{ visibleEvidence.redactionReport.redactedCount }} fields masked · {{ visibleEvidence.redactionReport.strippedRawPayloads }} raw hex stripped</dd>
+                    </dl>
                 </div>
                 <div class="md:col-span-5">
                     <img
-                        v-if="stagedSnapshotUrl"
-                        :src="stagedSnapshotUrl"
+                        v-if="visibleEvidence?.imageDataUrl"
+                        data-testid="copilot-evidence-img"
+                        :src="visibleEvidence.imageDataUrl"
                         alt="Staged waterfall snapshot"
                         class="w-full rounded border"
                         style="border-color: oklch(1 0 0 / 12%)"
                     />
                     <div v-else class="recessed-well p-4 text-center text-[11px] font-mono" :style="{ color: MUTED }">
-                        No snapshot staged yet — click Capture Frame or Snap &amp; Analyze (VL)
+                        No snapshot staged yet — click Capture Current Frame or Snap &amp; Analyze (VL)
                     </div>
                 </div>
             </div>

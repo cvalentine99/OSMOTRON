@@ -5,13 +5,13 @@ import OsmoMain from './components/OsmoMain.vue';
 export default defineComponent({
     name: 'App',
     components: {
-        OsmoMain
-    }
+        OsmoMain,
+    },
 });
 </script>
 
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { Radio, RefreshCw, ShieldAlert } from 'lucide-vue-next';
 import { apiFetch, login } from '@websdr/frontend-core';
 import { BRIGHT, GOLD, MUTED, RED, tintStyle } from '@/lib/obsidian';
@@ -21,6 +21,8 @@ const TOKEN_REFRESH_INTERVAL_MS = 45 * 60 * 1000;
 const authReady = ref(false);
 const authLoading = ref(false);
 const authError = ref<string | null>(null);
+const sessionExpired = ref(false);
+const sessionExpireReason = ref<string | null>(null);
 let refreshTimer: ReturnType<typeof setInterval> | undefined;
 
 const authErrorDisplay = computed(() => {
@@ -40,11 +42,19 @@ function stopTokenRefresh() {
 async function refreshSession() {
     try {
         await apiFetch('/api/auth/refresh', { method: 'POST' });
+        sessionExpired.value = false;
+        sessionExpireReason.value = null;
     } catch (err) {
         console.warn('Background session token refresh failed, attempting re-login', err);
         try {
             await login();
+            sessionExpired.value = false;
+            sessionExpireReason.value = null;
         } catch (loginErr) {
+            const msg = loginErr instanceof Error ? loginErr.message : String(loginErr);
+            sessionExpired.value = true;
+            sessionExpireReason.value = `Session expired (${msg}) — backend telemetry paused until re-authenticated.`;
+            window.dispatchEvent(new CustomEvent('osmotron:auth-expired', { detail: sessionExpireReason.value }));
             console.warn('Session re-login failed', loginErr);
         }
     }
@@ -65,6 +75,8 @@ async function performLogin() {
     try {
         await login();
         authReady.value = true;
+        sessionExpired.value = false;
+        sessionExpireReason.value = null;
         startTokenRefresh();
     } catch (err) {
         authReady.value = false;
@@ -73,6 +85,33 @@ async function performLogin() {
     } finally {
         authLoading.value = false;
     }
+}
+
+async function handleReauthenticate(): Promise<void> {
+    if (authLoading.value) return;
+    authLoading.value = true;
+    try {
+        await login();
+        sessionExpired.value = false;
+        sessionExpireReason.value = null;
+        window.dispatchEvent(new CustomEvent('osmotron:auth-restored'));
+        startTokenRefresh();
+    } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        sessionExpired.value = true;
+        sessionExpireReason.value = `Re-authentication failed: ${msg}`;
+    } finally {
+        authLoading.value = false;
+    }
+}
+
+function handleExternalAuthExpired(evt: Event) {
+    const custom = evt as CustomEvent<string | undefined>;
+    sessionExpired.value = true;
+    sessionExpireReason.value =
+        typeof custom.detail === 'string' && custom.detail.trim()
+            ? custom.detail
+            : 'Session authorization expired (HTTP 401) — re-authenticate to resume backend updates.';
 }
 
 function handleBeforeUnload() {
@@ -84,17 +123,25 @@ function handleBeforeUnload() {
 onMounted(() => {
     void performLogin();
     window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('osmotron:auth-expired', handleExternalAuthExpired);
 });
 
 onBeforeUnmount(() => {
     stopTokenRefresh();
     window.removeEventListener('beforeunload', handleBeforeUnload);
+    window.removeEventListener('osmotron:auth-expired', handleExternalAuthExpired);
 });
 </script>
 
 <template>
     <div class="obsidian-shell h-screen w-screen overflow-hidden bg-background text-foreground">
-        <OsmoMain v-if="authReady" />
+        <OsmoMain
+            v-if="authReady"
+            :auth-expired="sessionExpired"
+            :auth-expire-reason="sessionExpireReason"
+            :reauth-busy="authLoading"
+            @reauthenticate="handleReauthenticate"
+        />
         <div
             v-else
             class="h-full w-full grid-pattern flex items-center justify-center p-6"

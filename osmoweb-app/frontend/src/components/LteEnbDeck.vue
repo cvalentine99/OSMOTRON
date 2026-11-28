@@ -22,6 +22,7 @@ import {
     Zap,
 } from 'lucide-vue-next';
 import { apiWsUrl } from '@websdr/frontend-core';
+import { isAuthFailureError } from '@/composables/useSessionResilience';
 import MiniSparkline from '@/components/MiniSparkline.vue';
 import {
     discoverLteHardware,
@@ -56,15 +57,19 @@ const props = withDefaults(defineProps<{
     gsmBtsRunning?: boolean;
     activePassiveRxBus?: string | null;
     activeXmassBus?: string | null;
+    authoritativeBusClaims?: Array<{ bus: string; owner: string }>;
 }>(), {
     gsmBtsRunning: false,
     activePassiveRxBus: null,
     activeXmassBus: null,
+    authoritativeBusClaims: () => [],
 });
 
 const emit = defineEmits<{
     (event: 'state-change', state: LteStateResponse): void;
     (event: 'audit-lte-vl', state: LteStateResponse): void;
+    (event: 'auth-expired', reason: string): void;
+    (event: 'poll-error', error: string | null): void;
 }>();
 
 const state = ref<LteStateResponse | null>(null);
@@ -76,6 +81,7 @@ const rfContainmentConfirmed = ref(false);
 const copiedCmd = ref(false);
 const copiedEpc = ref(false);
 const wsConnected = ref(false);
+const configGeneration = ref(0);
 
 let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -178,8 +184,17 @@ const showUsbContentionWarning = computed(() => {
     return s.config.backend === 'soapy-usdr' && selectedWaveletDevice.value?.transport === 'usb';
 });
 
+const authoritativeLteBusClaim = computed<string | null>(() => {
+    const s = state.value;
+    if (!s || s.config.backend !== 'soapy-usdr' || !s.config.waveletBus) return null;
+    const hit = props.authoritativeBusClaims.find(
+        (c) => c.bus === s.config.waveletBus && !/lte|srsenb/i.test(c.owner),
+    );
+    return hit ? hit.owner : null;
+});
+
 const hardwareBusBlocked = computed(
-    () => showUsbContentionWarning.value || passiveRxBusContention.value || xmassBusContention.value,
+    () => showUsbContentionWarning.value || passiveRxBusContention.value || xmassBusContention.value || Boolean(authoritativeLteBusClaim.value),
 );
 
 const startDisabled = computed(() => {
@@ -219,8 +234,12 @@ async function loadState() {
     errorMsg.value = null;
     try {
         applyState(await fetchLteState());
+        emit('poll-error', null);
     } catch (err) {
-        errorMsg.value = formatApiError(err);
+        const msg = formatApiError(err);
+        errorMsg.value = msg;
+        emit('poll-error', msg);
+        if (isAuthFailureError(err)) emit('auth-expired', msg);
     } finally {
         loading.value = false;
     }
@@ -233,7 +252,9 @@ async function handleDiscover() {
         applyState(await discoverLteHardware());
         noticeMsg.value = 'Re-probed Wavelet SoapyUSDR hardware & EPC SCTP :36412 status.';
     } catch (err) {
-        errorMsg.value = formatApiError(err);
+        const msg = formatApiError(err);
+        errorMsg.value = msg;
+        if (isAuthFailureError(err)) emit('auth-expired', msg);
     } finally {
         loading.value = false;
     }
@@ -242,14 +263,20 @@ async function handleDiscover() {
 async function patchConfig(patch: Partial<LteEnbConfig>, toast?: string) {
     errorMsg.value = null;
     noticeMsg.value = null;
+    const gen = ++configGeneration.value;
     try {
-        applyState(await updateLteConfig(patch));
+        const next = await updateLteConfig(patch);
+        if (gen !== configGeneration.value) return;
+        applyState(next);
         if (patch.backend === 'soapy-usdr') {
             rfContainmentConfirmed.value = false;
         }
         if (toast) noticeMsg.value = toast;
     } catch (err) {
-        errorMsg.value = formatApiError(err);
+        if (gen !== configGeneration.value) return;
+        const msg = formatApiError(err);
+        errorMsg.value = msg;
+        if (isAuthFailureError(err)) emit('auth-expired', msg);
     }
 }
 
@@ -313,12 +340,17 @@ function disconnectWs() {
         reconnectTimer = undefined;
     }
     if (ws) {
+        const prev = ws;
+        ws = null;
         try {
-            ws.close();
+            prev.onopen = null;
+            prev.onmessage = null;
+            prev.onclose = null;
+            prev.onerror = null;
+            prev.close();
         } catch {
             // ignore
         }
-        ws = null;
     }
     wsConnected.value = false;
 }
@@ -330,10 +362,13 @@ function connectWs() {
     ws = sock;
 
     sock.onopen = () => {
+        if (ws !== sock) return;
         wsConnected.value = true;
+        void loadState();
     };
 
     sock.onmessage = (evt) => {
+        if (ws !== sock) return;
         try {
             const msg = JSON.parse(String(evt.data));
             if (msg?.type === 'LTE_STATE' && msg.state) {
@@ -353,16 +388,26 @@ function connectWs() {
     };
 
     sock.onclose = () => {
+        if (ws !== sock) return;
+        ws = null;
         wsConnected.value = false;
-        if (!unmounted && ws === sock) {
-            reconnectTimer = setTimeout(() => connectWs(), 3000);
+        if (!unmounted && reconnectTimer === undefined) {
+            reconnectTimer = setTimeout(() => {
+                reconnectTimer = undefined;
+                connectWs();
+            }, 3000);
         }
     };
 
     sock.onerror = () => {
+        if (ws !== sock) return;
         wsConnected.value = false;
     };
 }
+
+defineExpose({
+    refreshState: loadState,
+});
 
 function fmtUptime(sec: number): string {
     if (!sec) return '0s';
@@ -409,7 +454,7 @@ onBeforeUnmount(() => {
                 <AlertTriangle class="w-4 h-4 shrink-0" />
                 <span class="truncate">{{ errorMsg || state.lastError }}</span>
             </span>
-            <button v-if="errorMsg" type="button" class="p-0.5 hover:bg-white/10 rounded" @click="errorMsg = null">
+            <button v-if="errorMsg" type="button" class="p-0.5 hover:bg-white/10 rounded" aria-label="Dismiss LTE error" @click="errorMsg = null">
                 <X class="w-4 h-4" />
             </button>
         </div>
@@ -423,7 +468,7 @@ onBeforeUnmount(() => {
                 <Check class="w-4 h-4 shrink-0" />
                 <span class="truncate">{{ noticeMsg }}</span>
             </span>
-            <button type="button" class="p-0.5 hover:bg-white/10 rounded" @click="noticeMsg = null">
+            <button type="button" class="p-0.5 hover:bg-white/10 rounded" aria-label="Dismiss LTE notice" @click="noticeMsg = null">
                 <X class="w-4 h-4" />
             </button>
         </div>
@@ -459,7 +504,10 @@ onBeforeUnmount(() => {
             :style="tintStyle(ORANGE, 13, 34)"
         >
             <AlertTriangle class="w-4 h-4 shrink-0" />
-            <span v-if="passiveRxBusContention">
+            <span v-if="authoritativeLteBusClaim">
+                <strong>{{ authoritativeLteBusClaim }}</strong> holds Wavelet bus <strong>{{ state.config.waveletBus }}</strong>. Stop the active owner or switch to Zero-RF ZMQ Loopback.
+            </span>
+            <span v-else-if="passiveRxBusContention">
                 Zero-RF Passive RX Analyzer is currently streaming on <strong>{{ state.config.waveletBus }}</strong>. Stop Passive RX first, pick a different PCIe xMASS slot, or switch to Zero-RF ZMQ Loopback.
             </span>
             <span v-else-if="xmassBusContention">
@@ -537,6 +585,7 @@ onBeforeUnmount(() => {
                         class="p-2 rounded-lg transition-colors"
                         :style="tintStyle(CYAN, 10, 24)"
                         title="Re-probe Wavelet driver=usdr sensors & EPC status"
+                        aria-label="Re-probe Wavelet sensors and EPC status"
                         :disabled="loading"
                         @click="handleDiscover"
                     >
@@ -1123,4 +1172,30 @@ onBeforeUnmount(() => {
             </div>
         </div>
     </div>
+    <section
+        v-else
+        class="glass-card gold-accent-top p-6 flex flex-wrap items-center justify-between gap-3"
+        aria-label="4G LTE initialization status"
+    >
+        <div class="flex items-center gap-2.5">
+            <Radio class="w-5 h-5" :style="{ color: errorMsg ? RED : GOLD }" />
+            <div>
+                <h2 class="text-sm font-semibold" :style="{ color: BRIGHT }">
+                    {{ errorMsg ? '4G LTE Service Unreachable' : 'Loading 4G LTE eNodeB State...' }}
+                </h2>
+                <p class="text-xs font-mono mt-0.5" :style="{ color: errorMsg ? RED : MUTED }">
+                    {{ errorMsg || 'Querying /api/v1/lte/state...' }}
+                </p>
+            </div>
+        </div>
+        <button
+            type="button"
+            class="runtime-button inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-semibold"
+            :disabled="loading"
+            @click="loadState"
+        >
+            <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
+            {{ loading ? 'Retrying...' : 'Retry' }}
+        </button>
+    </section>
 </template>

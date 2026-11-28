@@ -26,6 +26,7 @@ import {
     fetchCoreOverview,
     updateCoreSubscriber,
 } from '@/services/coreOps';
+import { isAuthFailureError } from '@/composables/useSessionResilience';
 import type {
     CoreDaemonKey,
     CoreOverviewResponse,
@@ -52,15 +53,19 @@ import {
 const emit = defineEmits<{
     (event: 'overview-change', overview: CoreOverviewResponse): void;
     (event: 'audit-core-vl', overview: CoreOverviewResponse): void;
+    (event: 'auth-expired', reason: string): void;
+    (event: 'poll-error', error: string | null): void;
 }>();
 
 const overview = ref<CoreOverviewResponse | null>(null);
 const loading = ref(false);
 const autoPoll = ref(true);
+const stale = ref(false);
 const errorMsg = ref<string | null>(null);
 const noticeMsg = ref<string | null>(null);
 const searchQuery = ref('');
 const pendingDeleteImsi = ref<string | null>(null);
+let pollInFlight = false;
 
 // Provision / Edit SIM Form
 const editingImsi = ref<string | null>(null);
@@ -191,15 +196,24 @@ function startEditSubscriber(sub: CoreSubscriberRecord) {
 }
 
 async function refreshOverview(silent = false) {
+    if (pollInFlight) return;
+    pollInFlight = true;
     if (!silent) loading.value = true;
     try {
         const next = await fetchCoreOverview();
         overview.value = next;
+        stale.value = false;
         emit('overview-change', next);
+        emit('poll-error', null);
         if (!silent) errorMsg.value = null;
     } catch (err) {
-        errorMsg.value = formatApiError(err);
+        const msg = formatApiError(err);
+        errorMsg.value = msg;
+        if (overview.value) stale.value = true;
+        emit('poll-error', msg);
+        if (isAuthFailureError(err)) emit('auth-expired', msg);
     } finally {
+        pollInFlight = false;
         if (!silent) loading.value = false;
     }
 }
@@ -307,6 +321,10 @@ function stopPolling() {
     }
 }
 
+defineExpose({
+    refreshOverview: () => refreshOverview(false),
+});
+
 onMounted(() => {
     void refreshOverview(false);
     startPolling();
@@ -336,8 +354,9 @@ onBeforeUnmount(() => {
                     <ShieldCheck class="w-3 h-3 mr-1 inline-block" />
                     {{ overview ? (overview.plmn.emergencyCallsAllowed ? 'RACH EMERG: 1' : 'RACH EMERG: 0') : 'RACH EMERG: —' }}
                 </span>
-                <span class="text-[11px] tabular-nums" :style="{ color: MUTED }">
-                    LAST VTY POLL: <strong :style="{ color: SECONDARY_INK }">{{ formatClock(overview?.timestamp) }}</strong>
+                <span class="text-[11px] tabular-nums" :style="{ color: stale ? AMBER : MUTED }">
+                    LAST VTY POLL: <strong :style="{ color: stale ? AMBER : SECONDARY_INK }">{{ formatClock(overview?.timestamp) }}</strong>
+                    <span v-if="stale" class="ml-1.5 font-bold" :style="{ color: AMBER }">· STALE</span>
                 </span>
             </div>
 
@@ -383,11 +402,20 @@ onBeforeUnmount(() => {
         >
             <span class="flex items-center gap-2 min-w-0">
                 <AlertTriangle class="w-4 h-4 shrink-0" />
-                <span class="truncate">{{ errorMsg }}</span>
+                <span class="break-words">{{ errorMsg }}</span>
             </span>
-            <button type="button" class="p-0.5 hover:bg-white/10 rounded" @click="errorMsg = null">
-                <X class="w-4 h-4" />
-            </button>
+            <div class="flex items-center gap-1.5 shrink-0">
+                <button
+                    type="button"
+                    class="runtime-button px-2 py-0.5 rounded text-[10px] font-semibold"
+                    @click="refreshOverview(false)"
+                >
+                    Retry
+                </button>
+                <button type="button" class="p-0.5 hover:bg-white/10 rounded" aria-label="Dismiss core error" @click="errorMsg = null">
+                    <X class="w-4 h-4" />
+                </button>
+            </div>
         </div>
 
         <div
@@ -399,7 +427,7 @@ onBeforeUnmount(() => {
                 <CheckCircle2 class="w-4 h-4 shrink-0" />
                 <span class="truncate">{{ noticeMsg }}</span>
             </span>
-            <button type="button" class="p-0.5 hover:bg-white/10 rounded" @click="noticeMsg = null">
+            <button type="button" class="p-0.5 hover:bg-white/10 rounded" aria-label="Dismiss core notice" @click="noticeMsg = null">
                 <X class="w-4 h-4" />
             </button>
         </div>
@@ -619,6 +647,7 @@ onBeforeUnmount(() => {
                                             type="button"
                                             class="p-1 rounded text-[10px] hover:bg-white/10"
                                             :style="{ color: MUTED }"
+                                            aria-label="Cancel subscriber deletion"
                                             @click="pendingDeleteImsi = null"
                                         >
                                             <X class="w-3 h-3" />

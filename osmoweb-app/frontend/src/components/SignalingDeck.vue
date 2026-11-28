@@ -20,6 +20,8 @@ import {
     X,
 } from 'lucide-vue-next';
 import { apiWsUrl } from '@websdr/frontend-core';
+import { isAuthFailureError } from '@/composables/useSessionResilience';
+import type { SignalingInspectionState } from '@/types/console';
 import {
     clearSignalingEvents,
     downloadSignalingPcap,
@@ -50,6 +52,8 @@ import {
 const emit = defineEmits<{
     (event: 'summary-change', summary: { total: number; status: SignalingStatusResponse | null; recentEvents: SignalingEvent[] }): void;
     (event: 'audit-signaling-vl', payload: { status: SignalingStatusResponse | null; events: SignalingEvent[] }): void;
+    (event: 'auth-expired', reason: string): void;
+    (event: 'poll-error', error: string | null): void;
 }>();
 
 type FilterTab = 'all' | 'um' | 'rach' | 'paging' | 'mobility' | 'sms_ussd' | 'abis' | 'errors';
@@ -73,6 +77,8 @@ const searchQuery = ref('');
 const newestFirst = ref(false);
 const paused = ref(false);
 const wsConnected = ref(false);
+const wsStale = ref(false);
+const seqGapCount = ref(0);
 const loading = ref(false);
 const busyPcap = ref(false);
 const errorMsg = ref<string | null>(null);
@@ -200,9 +206,14 @@ async function loadSnapshot() {
         ]);
         status.value = st;
         events.value = evRes.events;
+        wsStale.value = false;
+        emit('poll-error', null);
         emitSummary();
     } catch (err) {
-        errorMsg.value = formatApiError(err);
+        const msg = formatApiError(err);
+        errorMsg.value = msg;
+        emit('poll-error', msg);
+        if (isAuthFailureError(err)) emit('auth-expired', msg);
     } finally {
         loading.value = false;
     }
@@ -214,12 +225,17 @@ function disconnectWs() {
         reconnectTimer = undefined;
     }
     if (ws) {
+        const prev = ws;
+        ws = null;
         try {
-            ws.close();
+            prev.onopen = null;
+            prev.onmessage = null;
+            prev.onclose = null;
+            prev.onerror = null;
+            prev.close();
         } catch {
             // ignore
         }
-        ws = null;
     }
     wsConnected.value = false;
 }
@@ -231,15 +247,20 @@ function connectWs() {
     ws = sock;
 
     sock.onopen = () => {
+        if (ws !== sock) return;
         wsConnected.value = true;
+        wsStale.value = false;
+        void loadSnapshot();
     };
 
     sock.onmessage = (evt) => {
+        if (ws !== sock) return;
         try {
             const msg = JSON.parse(String(evt.data));
             if (msg?.type === 'SIGNALING_CLEARED') {
                 events.value = [];
                 selectedSeq.value = null;
+                seqGapCount.value = 0;
                 if (status.value) {
                     status.value.stats = {
                         ...status.value.stats,
@@ -264,6 +285,11 @@ function connectWs() {
                 const ev = msg.event as SignalingEvent;
                 const alreadyExists = events.value.some((existing) => existing.seq === ev.seq);
                 if (alreadyExists) return;
+
+                const lastEv = events.value[events.value.length - 1];
+                if (lastEv && ev.seq > lastEv.seq + 1) {
+                    seqGapCount.value += ev.seq - lastEv.seq - 1;
+                }
 
                 events.value = [...events.value.slice(-499), ev];
                 if (status.value) {
@@ -290,14 +316,22 @@ function connectWs() {
     };
 
     sock.onclose = () => {
+        if (ws !== sock) return;
+        ws = null;
         wsConnected.value = false;
-        if (!unmounted && ws === sock) {
-            reconnectTimer = setTimeout(() => connectWs(), 3000);
+        wsStale.value = events.value.length > 0;
+        if (!unmounted && reconnectTimer === undefined) {
+            reconnectTimer = setTimeout(() => {
+                reconnectTimer = undefined;
+                connectWs();
+            }, 3000);
         }
     };
 
     sock.onerror = () => {
+        if (ws !== sock) return;
         wsConnected.value = false;
+        wsStale.value = events.value.length > 0;
     };
 }
 
@@ -362,6 +396,31 @@ function handleRunSignalingVlAudit() {
     });
 }
 
+function getInspectionState(): SignalingInspectionState {
+    return {
+        activeFilter: activeFilter.value,
+        searchQuery: searchQuery.value,
+        selectedSeq: selectedSeq.value,
+        newestFirst: newestFirst.value,
+    };
+}
+
+function restoreInspectionState(st?: SignalingInspectionState) {
+    if (!st) return;
+    if (FILTER_TABS.some((t) => t.id === st.activeFilter)) {
+        activeFilter.value = st.activeFilter as FilterTab;
+    }
+    searchQuery.value = st.searchQuery ?? '';
+    selectedSeq.value = st.selectedSeq ?? null;
+    newestFirst.value = Boolean(st.newestFirst);
+}
+
+defineExpose({
+    getInspectionState,
+    restoreInspectionState,
+    refreshSnapshot: loadSnapshot,
+});
+
 onMounted(async () => {
     unmounted = false;
     // Load initial snapshot first so apiFetch guarantees guest JWT cookie before WS handshake
@@ -388,11 +447,20 @@ onBeforeUnmount(() => {
         >
             <span class="flex items-center gap-2 min-w-0">
                 <AlertTriangle class="w-4 h-4 shrink-0" />
-                <span class="truncate">{{ errorMsg }}</span>
+                <span class="break-words">{{ errorMsg }}</span>
             </span>
-            <button type="button" class="p-0.5 hover:bg-white/10 rounded" @click="errorMsg = null">
-                <X class="w-4 h-4" />
-            </button>
+            <div class="flex items-center gap-1.5 shrink-0">
+                <button
+                    type="button"
+                    class="runtime-button px-2 py-0.5 rounded text-[10px] font-semibold"
+                    @click="loadSnapshot"
+                >
+                    Retry
+                </button>
+                <button type="button" class="p-0.5 hover:bg-white/10 rounded" aria-label="Dismiss signaling error" @click="errorMsg = null">
+                    <X class="w-4 h-4" />
+                </button>
+            </div>
         </div>
 
         <div
@@ -404,7 +472,7 @@ onBeforeUnmount(() => {
                 <Check class="w-4 h-4 shrink-0" />
                 <span class="truncate">{{ noticeMsg }}</span>
             </span>
-            <button type="button" class="p-0.5 hover:bg-white/10 rounded" @click="noticeMsg = null">
+            <button type="button" class="p-0.5 hover:bg-white/10 rounded" aria-label="Dismiss signaling notice" @click="noticeMsg = null">
                 <X class="w-4 h-4" />
             </button>
         </div>
@@ -485,8 +553,9 @@ onBeforeUnmount(() => {
                     {{ status?.stats.smsUssdCount ?? 0 }}
                     <span class="text-xs font-normal" :style="{ color: MUTED }">SMS / USSD</span>
                 </div>
-                <div class="text-[10.5px] font-mono tabular-nums" :style="{ color: MUTED }">
-                    WS {{ wsConnected ? 'STREAMING' : 'CONNECTING' }} · LIVE TAP ONLY
+                <div class="text-[10.5px] font-mono tabular-nums" :style="{ color: wsStale ? AMBER : MUTED }">
+                    WS {{ wsConnected ? 'STREAMING' : (wsStale ? 'STALE (RECONNECTING)' : 'DISCONNECTED') }}
+                    <span v-if="seqGapCount > 0" :style="{ color: ORANGE }"> · {{ seqGapCount }} SEQ GAPS</span>
                 </div>
             </div>
         </div>
@@ -520,8 +589,10 @@ onBeforeUnmount(() => {
                             :style="{ color: MUTED }"
                         />
                         <input
+                            data-testid="signaling-search-input"
                             v-model="searchQuery"
                             type="text"
+                            aria-label="Filter signaling events"
                             placeholder="Filter IMSI, message, ARFCN..."
                             class="runtime-field pl-8 pr-2.5 py-1 text-xs font-mono w-48"
                         />
@@ -555,6 +626,7 @@ onBeforeUnmount(() => {
                         :style="tintStyle(MUTED, 12, 24)"
                         :disabled="loading"
                         title="Refresh buffer"
+                        aria-label="Refresh signaling buffer"
                         @click="loadSnapshot"
                     >
                         <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
@@ -565,6 +637,7 @@ onBeforeUnmount(() => {
                         class="inline-flex items-center gap-1 px-2 py-1.5 rounded text-[11px] font-mono transition-colors hover:brightness-110"
                         :style="tintStyle(RED, 10, 24)"
                         title="Clear signaling buffer"
+                        aria-label="Clear signaling buffer"
                         @click="handleClear"
                     >
                         <Trash2 class="w-3.5 h-3.5" />
