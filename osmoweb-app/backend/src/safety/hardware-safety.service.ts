@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { sharedWaveletBusRegistry, normalizeWaveletBus } from '../common/wavelet-bus-registry';
 import {
     assertXmassCtrlSafe,
@@ -11,10 +11,12 @@ import type {
     BusThermalRecord,
     HardwareSafetyStatus,
     SafetyAuditEvent,
+    SafetyHandlerErrorRecord,
     ThermalState,
 } from './hardware-safety.types';
 
 const MAX_AUDIT_EVENTS = 60;
+const DEFAULT_ESTOP_HANDLER_TIMEOUT_MS = 4000;
 
 export type EmergencyStopHandler = (reason: string) => Promise<void> | void;
 
@@ -25,6 +27,13 @@ export class HardwareSafetyService implements OnModuleDestroy {
     private readonly busTemps = new Map<string, BusThermalRecord>();
     private readonly auditEvents: SafetyAuditEvent[] = [];
     private auditSeq = 0;
+
+    private stateVersion = 1;
+    private safetyEpoch = 0;
+    private activeEstopCount = 0;
+    private lastEstopAt: string | null = null;
+    private lastHandlerErrors: SafetyHandlerErrorRecord[] = [];
+    private estopHandlerTimeoutMs = DEFAULT_ESTOP_HANDLER_TIMEOUT_MS;
 
     private estopLatched = false;
     private thermalTripped = false;
@@ -89,6 +98,24 @@ export class HardwareSafetyService implements OnModuleDestroy {
     get thermalCutoffC(): number {
         const raw = Number(process.env.OSMOTRON_THERMAL_CUTOFF_C ?? 75);
         return Number.isFinite(raw) && raw >= 50 && raw <= 100 ? Math.max(this.thermalWarnC + 2, raw) : 75;
+    }
+
+    getSafetyEpoch(): number {
+        return this.safetyEpoch;
+    }
+
+    isEstopInProgress(): boolean {
+        return this.activeEstopCount > 0;
+    }
+
+    isLatched(): boolean {
+        return this.estopLatched || this.thermalTripped;
+    }
+
+    setHandlerTimeoutForTest(timeoutMs: number): void {
+        if (Number.isFinite(timeoutMs) && timeoutMs >= 20) {
+            this.estopHandlerTimeoutMs = Math.round(timeoutMs);
+        }
     }
 
     registerEmergencyStopHandler(name: string, handler: EmergencyStopHandler): () => void {
@@ -156,9 +183,18 @@ export class HardwareSafetyService implements OnModuleDestroy {
             const reason = `THERMAL CUTOFF TRIPPED on ${bus}: ${rounded.toFixed(1)} °C >= ${this.thermalCutoffC} °C`;
             this.thermalTripped = true;
             this.tripReason = reason;
+            this.safetyEpoch += 1;
+            this.stateVersion += 1;
+            this.lastEstopAt = new Date().toISOString();
+            this.activeEstopCount += 1;
             this.logger.error(reason);
             this.recordEvent('critical', 'thermal', reason);
-            await this.invokeAllEstopHandlers(reason);
+            try {
+                await this.invokeAllEstopHandlers(reason);
+            } finally {
+                this.activeEstopCount = Math.max(0, this.activeEstopCount - 1);
+                this.stateVersion += 1;
+            }
         }
 
         return rec;
@@ -167,13 +203,28 @@ export class HardwareSafetyService implements OnModuleDestroy {
     async triggerEmergencyStop(reason = 'Operator triggered Hardware E-STOP'): Promise<HardwareSafetyStatus> {
         this.estopLatched = true;
         this.tripReason = reason;
-        this.logger.error(`HARDWARE E-STOP ACTIVATED: ${reason}`);
+        this.safetyEpoch += 1;
+        this.stateVersion += 1;
+        this.lastEstopAt = new Date().toISOString();
+        this.lastHandlerErrors = [];
+        this.activeEstopCount += 1;
+        this.logger.error(`HARDWARE E-STOP ACTIVATED (epoch ${this.safetyEpoch}): ${reason}`);
         this.recordEvent('critical', 'estop', reason);
-        await this.invokeAllEstopHandlers(reason);
+        try {
+            await this.invokeAllEstopHandlers(reason);
+        } finally {
+            this.activeEstopCount = Math.max(0, this.activeEstopCount - 1);
+            this.stateVersion += 1;
+        }
         return this.getStatus();
     }
 
     clearSafetyLatch(): HardwareSafetyStatus {
+        if (this.activeEstopCount > 0) {
+            throw new ConflictException(
+                'Cannot clear safety latch while emergency-stop hardware teardown is still in progress',
+            );
+        }
         const hotBuses = Array.from(this.busTemps.values()).filter((b) => b.tempC >= this.thermalWarnC);
         if (hotBuses.length > 0) {
             const detail = hotBuses.map((b) => `${b.bus} (${b.tempC.toFixed(1)} °C)`).join(', ');
@@ -184,21 +235,44 @@ export class HardwareSafetyService implements OnModuleDestroy {
         this.estopLatched = false;
         this.thermalTripped = false;
         this.tripReason = null;
+        this.stateVersion += 1;
         this.recordEvent('info', 'estop', 'Safety latch cleared (all bus temperatures nominal)');
         return this.getStatus();
     }
 
     private async invokeAllEstopHandlers(reason: string): Promise<void> {
         const tasks: Array<Promise<void>> = [];
+        const timeoutMs = this.estopHandlerTimeoutMs;
         for (const [name, fn] of this.estopHandlers.entries()) {
             tasks.push(
-                Promise.resolve()
-                    .then(() => fn(reason))
-                    .catch((err) => {
-                        this.logger.error(
-                            `Emergency stop handler "${name}" failed: ${err instanceof Error ? err.message : String(err)}`,
-                        );
-                    }),
+                new Promise<void>((resolveTask) => {
+                    let settled = false;
+                    const timer = setTimeout(() => {
+                        if (settled) return;
+                        settled = true;
+                        const errText = `timed out after ${timeoutMs}ms`;
+                        this.lastHandlerErrors.push({ handler: name, error: errText });
+                        this.logger.error(`Emergency stop handler "${name}" ${errText}`);
+                        this.recordEvent('critical', 'estop', `E-STOP handler "${name}" ${errText}`);
+                        resolveTask();
+                    }, timeoutMs);
+                    if (typeof timer.unref === 'function') timer.unref();
+
+                    Promise.resolve()
+                        .then(() => fn(reason))
+                        .catch((err) => {
+                            const errText = err instanceof Error ? err.message : String(err);
+                            this.lastHandlerErrors.push({ handler: name, error: errText });
+                            this.logger.error(`Emergency stop handler "${name}" failed: ${errText}`);
+                            this.recordEvent('critical', 'estop', `E-STOP handler "${name}" failed: ${errText}`);
+                        })
+                        .finally(() => {
+                            if (settled) return;
+                            settled = true;
+                            clearTimeout(timer);
+                            resolveTask();
+                        });
+                }),
             );
         }
         await Promise.all(tasks);
@@ -280,6 +354,11 @@ export class HardwareSafetyService implements OnModuleDestroy {
 
     getStatus(): HardwareSafetyStatus {
         return {
+            stateVersion: this.stateVersion,
+            safetyEpoch: this.safetyEpoch,
+            estopInProgress: this.activeEstopCount > 0,
+            lastEstopAt: this.lastEstopAt,
+            lastHandlerErrors: this.lastHandlerErrors.map((e) => ({ ...e })),
             safeRxOnly: this.safeRxOnly,
             maxTxGainDb: this.maxTxGainDb,
             thermalWarnC: this.thermalWarnC,
@@ -298,6 +377,12 @@ export class HardwareSafetyService implements OnModuleDestroy {
 
     /** Test-only helper for isolated unit/verifier resets */
     resetForTest(): void {
+        this.stateVersion = 1;
+        this.safetyEpoch = 0;
+        this.activeEstopCount = 0;
+        this.lastEstopAt = null;
+        this.lastHandlerErrors = [];
+        this.estopHandlerTimeoutMs = DEFAULT_ESTOP_HANDLER_TIMEOUT_MS;
         this.estopLatched = false;
         this.thermalTripped = false;
         this.tripReason = null;

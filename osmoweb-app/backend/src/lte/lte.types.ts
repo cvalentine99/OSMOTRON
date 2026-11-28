@@ -138,6 +138,12 @@ export interface LteEpcStatus {
 }
 
 export interface LteStateResponse {
+    stateVersion: number;
+    safetyEpoch: number;
+    lastCommandId: string | null;
+    sessionId: string | null;
+    canonicalDeviceId: string | null;
+    hardwareBacked: boolean;
     status: LteRunStatus;
     s1Status: LteS1Status;
     pid: number | null;
@@ -168,6 +174,8 @@ export interface LteStateResponse {
 }
 
 export interface UpdateLteConfigInput {
+    expectedVersion?: number;
+    commandId?: string;
     backend?: LteBackendMode;
     waveletBus?: string;
     linkFormat?: LteLinkFormat;

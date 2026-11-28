@@ -115,9 +115,13 @@ export interface XmassSpectrumStreamState {
     channel: 'rx' | 'tx';
     source: 'xmass';
     fps: number;
+    sessionId?: string | null;
 }
 
 export interface XmassBoardState {
+    stateVersion: number;
+    safetyEpoch: number;
+    lastCommandId: string | null;
     mode: 'hardware' | 'standby';
     hardwareDetectedCount: number;
     detectedNodes: string[];
@@ -146,6 +150,8 @@ export interface XmassBoardState {
 }
 
 export interface UpdateXmassBoardInput {
+    expectedVersion?: number;
+    commandId?: string;
     bifurcation?: XmassBifurcationMode;
     wireFormat?: XmassWireFormat;
     syncMode?: XmassSyncMode;
@@ -159,6 +165,8 @@ export interface UpdateXmassBoardInput {
 }
 
 export interface UpdateXmassSlotInput {
+    expectedVersion?: number;
+    commandId?: string;
     enabled?: boolean;
     role?: XmassSlotRole;
     rxFreqHz?: number;

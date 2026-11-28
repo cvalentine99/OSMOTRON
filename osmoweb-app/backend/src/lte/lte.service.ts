@@ -13,6 +13,12 @@ import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSyn
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { promisify } from 'util';
+import {
+    AsyncResourceSerializer,
+    generateRuntimeSessionId,
+    StateVersionTracker,
+} from '../common/command-coordinator';
+import { canonicalWaveletDeviceId } from '../common/hardware-identity';
 import { sharedWaveletBusRegistry } from '../common/wavelet-bus-registry';
 import { sharedHardwareSafetyService } from '../safety/hardware-safety.service';
 import {
@@ -99,8 +105,11 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
     private s1Status: LteS1Status = 'disconnected';
     private child: ChildProcess | undefined;
     private startedAtMs: number | null = null;
+    private sessionId: string | null = null;
     private lastExitCode: number | null = null;
     private lastError: string | null = null;
+    private readonly serializer = new AsyncResourceSerializer();
+    private readonly stateVersions = new StateVersionTracker();
     private rfOverruns = 0;
     private rfUnderflows = 0;
     private rfLate = 0;
@@ -152,7 +161,7 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
         this.probeBinariesSync();
         this.unregisterEstop = sharedHardwareSafetyService.registerEmergencyStopHandler('LteService', async (reason) => {
             this.pushLog('system', 'error', `Emergency stop triggered: ${reason}`);
-            await this.stop();
+            await this.stopUnlocked();
         });
     }
 
@@ -293,6 +302,10 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
      * plus live EPC SCTP :36412 status. Never opens USB hardware while `srsenb` is actively holding it.
      */
     async discoverHardware(): Promise<LteStateResponse> {
+        return this.serializer.runExclusive(() => this.discoverHardwareUnlocked());
+    }
+
+    private async discoverHardwareUnlocked(): Promise<LteStateResponse> {
         this.probeBinariesSync();
         await this.checkEpcStatus();
 
@@ -390,7 +403,20 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
         const bandwidthBudget = computeLteBandwidthBudget(this.config.nPrb, this.config.linkFormat);
         const isActive = this.status === 'starting' || this.status === 'running';
 
+        const selectedDev = this.config.backend === 'soapy-usdr'
+            ? (this.waveletDevices.find((d) => d.bus === this.config.waveletBus) ?? null)
+            : null;
+        const canonicalDeviceId = selectedDev
+            ? canonicalWaveletDeviceId(selectedDev.bus, selectedDev.serial)
+            : null;
+
         return {
+            stateVersion: this.stateVersions.current,
+            safetyEpoch: sharedHardwareSafetyService.getSafetyEpoch(),
+            lastCommandId: this.stateVersions.lastCommandId,
+            sessionId: this.sessionId,
+            canonicalDeviceId,
+            hardwareBacked: Boolean(selectedDev),
             status: this.status,
             s1Status: this.s1Status,
             pid: this.child?.pid ?? null,
@@ -425,6 +451,7 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
         if (this.status === 'starting' || this.status === 'running' || this.status === 'stopping') {
             throw new ConflictException('Stop the running srsENB instance before modifying LTE configuration');
         }
+        this.stateVersions.assertExpectedVersion(input.expectedVersion, '4G LTE eNodeB');
 
         // Stage all mutations atomically so any 400 validation error leaves active config untouched
         const next: LteEnbConfig = { ...this.config };
@@ -569,14 +596,23 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
         }
 
         this.config = next;
+        this.stateVersions.bump(input.commandId);
         const state = this.getState();
         this.broadcast({ type: 'LTE_STATE', state });
         return state;
     }
 
     async start(input?: StartLteInput): Promise<LteStateResponse> {
+        return this.serializer.runExclusive(() => this.startUnlocked(input));
+    }
+
+    private async startUnlocked(input?: StartLteInput): Promise<LteStateResponse> {
+        const startEpoch = sharedHardwareSafetyService.getSafetyEpoch();
         if (this.status === 'starting' || this.status === 'running' || this.status === 'stopping') {
             throw new ConflictException('srsENB is already active');
+        }
+        if (sharedHardwareSafetyService.isLatched()) {
+            throw new BadRequestException('Hardware E-STOP or thermal latch active: clear latch before starting srsENB.');
         }
 
         this.probeBinariesSync();
@@ -596,7 +632,10 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
                 );
             }
             if (!this.config.waveletBus) {
-                await this.discoverHardware();
+                await this.discoverHardwareUnlocked();
+            }
+            if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+                throw new ConflictException('srsENB start aborted because Hardware E-STOP fired during setup.');
             }
             const detected = this.waveletDevices.some((d) => d.bus === this.config.waveletBus);
             if (!this.config.waveletBus || !detected) {
@@ -613,6 +652,10 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
         }
 
         await this.checkEpcStatus();
+        if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+            sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
+            throw new ConflictException('srsENB start aborted because Hardware E-STOP fired during EPC check.');
+        }
         mkdirSync(this.runtimeDir, { recursive: true, mode: 0o700 });
 
         // Reset stale per-session telemetry artifacts cleanly
@@ -632,10 +675,15 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
             sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
             throw err;
         }
+        if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+            sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
+            throw new ConflictException('srsENB start aborted because Hardware E-STOP fired before spawn.');
+        }
 
         this.status = 'starting';
         this.s1Status = 'connecting';
         this.startedAtMs = Date.now();
+        this.sessionId = generateRuntimeSessionId('lte');
         this.lastExitCode = null;
         this.lastError = null;
         this.rfOverruns = 0;
@@ -657,6 +705,18 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
             cwd: this.runtimeDir,
         });
         this.child = proc;
+
+        // Post-spawn E-STOP epoch re-verification
+        if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+            try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+            this.child = undefined;
+            this.sessionId = null;
+            this.status = 'stopped';
+            this.s1Status = 'disconnected';
+            sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
+            this.stateVersions.bump();
+            throw new ConflictException('srsENB killed immediately because Hardware E-STOP fired mid-spawn.');
+        }
 
         const handleChunk = (stream: 'stdout' | 'stderr', chunk: Buffer) => {
             const text = chunk.toString('utf8');
@@ -697,11 +757,13 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
         proc.on('error', (err: Error) => {
             if (this.child !== proc) return;
             this.child = undefined;
+            this.sessionId = null;
             sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
             this.stopMetricsPolling();
             this.status = 'error';
             this.s1Status = 'disconnected';
             this.lastError = err.message;
+            this.stateVersions.bump();
             this.pushLog('system', 'error', `srsenb spawn error: ${err.message}`);
             this.broadcast({ type: 'LTE_STATE', state: this.getState() });
         });
@@ -710,6 +772,7 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
             if (this.child !== proc) return;
             const wasStopping = this.status === 'stopping';
             this.child = undefined;
+            this.sessionId = null;
             sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
             this.stopMetricsPolling();
             this.readLiveMetricsFiles(); // final flush of CSV/JSON/PCAP sizes
@@ -721,6 +784,7 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
                 this.status = 'error';
                 this.lastError = `srsenb exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'none'})`;
             }
+            this.stateVersions.bump();
             this.pushLog(
                 'system',
                 this.status === 'error' ? 'error' : 'info',
@@ -730,22 +794,30 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
         });
 
         this.startMetricsPolling();
+        this.stateVersions.bump();
         const state = this.getState();
         this.broadcast({ type: 'LTE_STATE', state });
         return state;
     }
 
     async stop(): Promise<LteStateResponse> {
+        return this.serializer.runExclusive(() => this.stopUnlocked());
+    }
+
+    private async stopUnlocked(): Promise<LteStateResponse> {
         const proc = this.child;
         if (!proc) {
             sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
             this.status = 'stopped';
+            this.sessionId = null;
             this.s1Status = 'disconnected';
             this.stopMetricsPolling();
+            this.stateVersions.bump();
             return this.getState();
         }
 
         this.status = 'stopping';
+        this.stateVersions.bump();
         this.pushLog('system', 'info', 'Sending SIGINT to srsENB (flushing MAC/S1AP PCAPs)...');
         this.broadcast({ type: 'LTE_STATE', state: this.getState() });
 
@@ -789,7 +861,9 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
             }, 8000);
         });
 
+        this.sessionId = null;
         this.readLiveMetricsFiles();
+        this.stateVersions.bump();
         const state = this.getState();
         this.broadcast({ type: 'LTE_STATE', state });
         return state;

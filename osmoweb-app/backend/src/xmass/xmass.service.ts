@@ -4,6 +4,12 @@ import { join } from 'path';
 import { execFile, spawn } from 'child_process';
 import type { ChildProcess } from 'child_process';
 import { promisify } from 'util';
+import {
+    AsyncResourceSerializer,
+    generateRuntimeSessionId,
+    StateVersionTracker,
+} from '../common/command-coordinator';
+import { canonicalWaveletDeviceId } from '../common/hardware-identity';
 import { sharedWaveletBusRegistry } from '../common/wavelet-bus-registry';
 import { sharedHardwareSafetyService } from '../safety/hardware-safety.service';
 import type {
@@ -91,6 +97,13 @@ const XMASS_PROFILES: XmassProfileSpec[] = [
 export interface WireSpectrumFrame {
     channel: 'rx' | 'tx';
     source: 'xmass';
+    sourceKey?: string;
+    bus?: string | null;
+    canonicalDeviceId?: string | null;
+    sessionId?: string | null;
+    frameSeq?: number;
+    amplitudeUnit?: 'dBFS';
+    calibrated?: false;
     centerFreqHz: number;
     sampleRateHz: number;
     fftSize: number;
@@ -102,6 +115,8 @@ export interface WireSpectrumFrame {
     dcOffsetDbfs: number;
     clipCount: number;
     timestampMs: number;
+    acquisitionTimestampMs?: number | null;
+    serverEmitTimestampMs?: number;
 }
 
 function clamp(val: number, min: number, max: number): number {
@@ -329,9 +344,13 @@ export class XmassService implements OnModuleDestroy {
         channel: 'rx',
         source: 'xmass',
         fps: 12,
+        sessionId: null,
     };
+    private spectrumFrameSeq = 0;
     private spectrumListeners = new Set<(frame: WireSpectrumFrame) => void>();
     private hardwareProc: ChildProcess | undefined;
+    private readonly serializer = new AsyncResourceSerializer();
+    private readonly stateVersions = new StateVersionTracker();
     private readonly unregisterEstop: () => void;
 
     constructor() {
@@ -341,6 +360,7 @@ export class XmassService implements OnModuleDestroy {
             this.p1.rfEn = false;
             this.p1.rfNoiseEn = false;
             this.stopSpectrumStream();
+            this.stateVersions.bump();
             this.recordCommandHistory('EMERGENCY STOP: P1.RF_EN=0 forced OFF', this.buildRegisterPreviewCommands());
         });
     }
@@ -398,16 +418,19 @@ export class XmassService implements OnModuleDestroy {
     }
 
     async discoverHardware(): Promise<XmassBoardState> {
-        this.probeHardwareSync();
-        if (this.usdrDmCreateBin && this.detectedNodes.length > 0) {
-            try {
-                await execFileAsync(this.usdrDmCreateBin, ['-Q'], { timeout: 3000 });
-            } catch (err) {
-                this.logger.warn(`usdr_dm_create -Q probe note: ${err instanceof Error ? err.message : String(err)}`);
+        return this.serializer.runExclusive(async () => {
+            this.probeHardwareSync();
+            if (this.usdrDmCreateBin && this.detectedNodes.length > 0) {
+                try {
+                    await execFileAsync(this.usdrDmCreateBin, ['-Q'], { timeout: 3000 });
+                } catch (err) {
+                    this.logger.warn(`usdr_dm_create -Q probe note: ${err instanceof Error ? err.message : String(err)}`);
+                }
             }
-        }
-        this.recordCommandHistory('PCIe /dev/usdr* hardware scan', ['usdr_dm_create -Q']);
-        return this.getState();
+            this.stateVersions.bump();
+            this.recordCommandHistory('PCIe /dev/usdr* hardware scan', ['usdr_dm_create -Q']);
+            return this.getState();
+        });
     }
 
     private buildRegisterPreviewCommands(): string[] {
@@ -530,6 +553,9 @@ export class XmassService implements OnModuleDestroy {
 
     getState(): XmassBoardState {
         return {
+            stateVersion: this.stateVersions.current,
+            safetyEpoch: sharedHardwareSafetyService.getSafetyEpoch(),
+            lastCommandId: this.stateVersions.lastCommandId,
             mode: this.detectedNodes.length > 0 ? 'hardware' : 'standby',
             hardwareDetectedCount: this.detectedNodes.length,
             detectedNodes: [...this.detectedNodes],
@@ -559,6 +585,10 @@ export class XmassService implements OnModuleDestroy {
     }
 
     async applyProfile(profileIdRaw: string): Promise<XmassBoardState> {
+        return this.serializer.runExclusive(() => this.applyProfileUnlocked(profileIdRaw));
+    }
+
+    private async applyProfileUnlocked(profileIdRaw: string): Promise<XmassBoardState> {
         const id = profileIdRaw.trim() as XmassProfileId;
         const spec = XMASS_PROFILES.find((p) => p.id === id);
         if (!spec) {
@@ -721,11 +751,12 @@ export class XmassService implements OnModuleDestroy {
             }));
             this.activeProfileId = id;
             if (this.detectedNodes.length > 0 && this.usdrDmCreateBin) {
-                await this.runZeroRfCalibration('LO');
+                await this.runZeroRfCalibrationUnlocked('LO');
             } else {
                 this.lastCalAudit = null;
                 await this.applyHardwareRegistersIfPresent();
             }
+            this.stateVersions.bump();
             this.recordCommandHistory(`Profile: ${spec.name} (P1.RF_EN=0)`, this.buildRegisterPreviewCommands());
             return this.getState();
         }
@@ -738,11 +769,18 @@ export class XmassService implements OnModuleDestroy {
             }
         }
         await this.applyHardwareRegistersIfPresent();
+        this.stateVersions.bump();
         this.recordCommandHistory(`Profile: ${spec.name} (P1.RF_EN=0)`, this.buildRegisterPreviewCommands());
         return this.getState();
     }
 
     async updateBoard(input: UpdateXmassBoardInput): Promise<XmassBoardState> {
+        return this.serializer.runExclusive(() => this.updateBoardUnlocked(input));
+    }
+
+    private async updateBoardUnlocked(input: UpdateXmassBoardInput): Promise<XmassBoardState> {
+        this.stateVersions.assertExpectedVersion(input.expectedVersion, 'xMASS board');
+        const startEpoch = sharedHardwareSafetyService.getSafetyEpoch();
         // Stage all updates against copies so rejected 400 requests never partially mutate board state
         let nextBifurcation = this.bifurcation;
         let nextWireFormat = this.wireFormat;
@@ -880,8 +918,16 @@ export class XmassService implements OnModuleDestroy {
         this.p1 = nextP1;
         this.slots = nextSlots;
         this.activeProfileId = 'custom';
+        this.stateVersions.bump(input.commandId);
 
-        await this.applyHardwareRegistersIfPresent();
+        await this.applyHardwareRegistersIfPresent(startEpoch);
+        // Post-await E-STOP epoch re-verification: never leave PA armed if E-STOP fired mid-write
+        if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+            this.p1.rfEn = false;
+            this.p1.rfNoiseEn = false;
+            this.stateVersions.bump();
+            throw new ConflictException('xMASS board update aborted because Hardware E-STOP fired mid-command (P1.RF_EN forced OFF).');
+        }
         this.recordCommandHistory(
             `Board update (${this.bifurcation}, ${this.wireFormat}, RF_EN=${this.p1.rfEn ? 1 : 0})`,
             this.buildRegisterPreviewCommands(),
@@ -890,6 +936,7 @@ export class XmassService implements OnModuleDestroy {
     }
 
     updateSlot(slotId: string, input: UpdateXmassSlotInput): XmassBoardState {
+        this.stateVersions.assertExpectedVersion(input.expectedVersion, 'xMASS slot');
         const upper = slotId.toUpperCase() as XmassSlotId;
         if (!SLOT_IDS.includes(upper)) {
             throw new BadRequestException(`Invalid xMASS slot "${slotId}" (expected A, B, C, or D)`);
@@ -954,6 +1001,7 @@ export class XmassService implements OnModuleDestroy {
 
         this.slots[idx] = next;
         this.activeProfileId = 'custom';
+        this.stateVersions.bump(input.commandId);
         this.recordCommandHistory(
             `Slot ${upper} update (${next.role}, ${(next.rxFreqHz / 1_000_000).toFixed(2)} MHz, ${(next.sampleRateHz / 1_000_000).toFixed(2)} MSps)`,
             [this.buildCommandPreview()],
@@ -961,7 +1009,7 @@ export class XmassService implements OnModuleDestroy {
         return this.getState();
     }
 
-    private async applyHardwareRegistersIfPresent(): Promise<void> {
+    private async applyHardwareRegistersIfPresent(expectedSafetyEpoch?: number): Promise<void> {
         if (this.detectedNodes.length === 0 || !this.usdrRegistersBin) {
             return;
         }
@@ -973,6 +1021,14 @@ export class XmassService implements OnModuleDestroy {
             ['-D', 'bus=pci/dev/usdr0', '-p', `/dm/sdr/0/sync/cal/freq=${this.calFreqHz}`],
         ];
         for (const args of commands) {
+            if (
+                expectedSafetyEpoch !== undefined &&
+                (sharedHardwareSafetyService.getSafetyEpoch() !== expectedSafetyEpoch || sharedHardwareSafetyService.isLatched())
+            ) {
+                this.p1.rfEn = false;
+                this.p1.rfNoiseEn = false;
+                return;
+            }
             try {
                 await execFileAsync(this.usdrRegistersBin, args, { timeout: 3000 });
             } catch (err) {
@@ -1035,6 +1091,11 @@ export class XmassService implements OnModuleDestroy {
      * Requires physical PCIe /dev/usdr* hardware — never fabricates calibration data.
      */
     async runZeroRfCalibration(calSource: 'LO' | 'NOISE' | 'LOOPBACK' = 'LO'): Promise<XmassBoardState> {
+        return this.serializer.runExclusive(() => this.runZeroRfCalibrationUnlocked(calSource));
+    }
+
+    private async runZeroRfCalibrationUnlocked(calSource: 'LO' | 'NOISE' | 'LOOPBACK' = 'LO'): Promise<XmassBoardState> {
+        const startEpoch = sharedHardwareSafetyService.getSafetyEpoch();
         // Check bus contention FIRST (atomic — never mutate board calibration registers on 409 Conflict!)
         for (const node of this.detectedNodes) {
             const holder = sharedWaveletBusRegistry.getHolder(node);
@@ -1088,7 +1149,7 @@ export class XmassService implements OnModuleDestroy {
                 claimedNodes.push(node);
             }
 
-            await this.applyHardwareRegistersIfPresent();
+            await this.applyHardwareRegistersIfPresent(startEpoch);
 
             const rawChannels: Array<Omit<XmassChannelCalEntry, 'gainDeltaDb'>> = [];
             let refIq: Int16Array | null = null;
@@ -1097,6 +1158,9 @@ export class XmassService implements OnModuleDestroy {
                 const slot = this.slots[slotIdx]!;
                 if (!slot.detected || !slot.enabled) continue;
                 for (const sub of [0, 1] as const) {
+                    if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+                        throw new ConflictException('xMASS calibration aborted because Hardware E-STOP fired mid-sweep.');
+                    }
                     const ch = slotIdx * 2 + sub;
                     const iq = await this.captureSlotCalIq(slot, sub);
                     if (!refIq) refIq = iq;
@@ -1175,11 +1239,13 @@ export class XmassService implements OnModuleDestroy {
             }
         }
 
+        this.stateVersions.bump();
         this.recordCommandHistory(`Zero-RF ${calSource} hardware calibration sweep`, this.buildRegisterPreviewCommands());
         return this.getState();
     }
 
     startSpectrumStream(slotId: string = 'B', channel: 'rx' | 'tx' = 'rx'): XmassBoardState {
+        const startEpoch = sharedHardwareSafetyService.getSafetyEpoch();
         const upper = String(slotId).toUpperCase() as XmassSlotId;
         const slot = this.slots.find((s) => s.slot === upper);
         if (!slot) {
@@ -1189,6 +1255,9 @@ export class XmassService implements OnModuleDestroy {
             throw new BadRequestException(
                 `Slot ${upper} (${slot.devicePath}) is not detected on PCIe bus or usdr_dm_create is missing. Seat Wavelet xMASS PCIe hardware and click Re-scan.`,
             );
+        }
+        if (sharedHardwareSafetyService.isLatched()) {
+            throw new BadRequestException('Hardware E-STOP latched: clear E-STOP before starting xMASS spectrum stream.');
         }
 
         this.stopSpectrumStream();
@@ -1200,15 +1269,19 @@ export class XmassService implements OnModuleDestroy {
             );
         }
 
+        const sessionId = generateRuntimeSessionId(`xmass-${upper.toLowerCase()}`);
+        this.spectrumFrameSeq = 0;
         this.spectrumState = {
             active: true,
             slot: upper,
             channel,
             source: 'xmass',
             fps: 12,
+            sessionId,
         };
 
-        this.startHardwareStreamProcess(slot, channel);
+        this.startHardwareStreamProcess(slot, channel, sessionId, startEpoch);
+        this.stateVersions.bump();
         return this.getState();
     }
 
@@ -1223,10 +1296,17 @@ export class XmassService implements OnModuleDestroy {
         }
         sharedWaveletBusRegistry.releaseAllForOwner('xMASS PCIe Spectrum');
         this.spectrumState.active = false;
+        this.spectrumState.sessionId = null;
+        this.stateVersions.bump();
         return this.getState();
     }
 
-    private startHardwareStreamProcess(slot: XmassSlotConfig, channel: 'rx' | 'tx'): void {
+    private startHardwareStreamProcess(
+        slot: XmassSlotConfig,
+        channel: 'rx' | 'tx',
+        sessionId: string,
+        startEpoch: number,
+    ): void {
         if (!this.usdrDmCreateBin) return;
         const args = [
             '-D', `bus=pci${slot.devicePath}`,
@@ -1248,6 +1328,17 @@ export class XmassService implements OnModuleDestroy {
         const proc = spawn(this.usdrDmCreateBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
         this.hardwareProc = proc;
 
+        if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+            try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+            this.hardwareProc = undefined;
+            this.spectrumState.active = false;
+            this.spectrumState.sessionId = null;
+            sharedWaveletBusRegistry.releaseAllForOwner('xMASS PCIe Spectrum');
+            throw new ConflictException('xMASS stream killed immediately because Hardware E-STOP fired mid-spawn.');
+        }
+
+        const canonicalId = canonicalWaveletDeviceId(slot.devicePath);
+        const normBus = `pci${slot.devicePath}`;
         const neededBytes = 512 * 4;
         let accum = Buffer.alloc(0);
         let lastEmit = 0;
@@ -1268,11 +1359,20 @@ export class XmassService implements OnModuleDestroy {
             this.emitSpectrumFrame({
                 channel,
                 source: 'xmass',
+                sourceKey: `xmass:${slot.slot}`,
+                bus: normBus,
+                canonicalDeviceId: canonicalId,
+                sessionId,
+                frameSeq: ++this.spectrumFrameSeq,
+                amplitudeUnit: 'dBFS',
+                calibrated: false,
                 centerFreqHz: channel === 'rx' ? slot.rxFreqHz : slot.txFreqHz,
                 sampleRateHz: Math.min(slot.sampleRateHz, 10_000_000),
                 fftSize: 512,
                 ...res,
                 timestampMs: now,
+                acquisitionTimestampMs: now,
+                serverEmitTimestampMs: now,
             });
         });
 
