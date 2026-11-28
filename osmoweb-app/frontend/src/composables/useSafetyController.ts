@@ -30,6 +30,8 @@ export function createSafetyController() {
     const lastSuccessMs = ref<number | null>(null);
     const lastPollError = ref<string | null>(null);
     const latchTimestampMs = ref<number | null>(null);
+    const localSafetyEpoch = ref(0);
+    let lastAppliedStateVersion = 0;
 
     const safetyBusy = ref(false);
     const estopInFlight = ref(false);
@@ -50,7 +52,16 @@ export function createSafetyController() {
         Boolean(effectiveStatus.value && (effectiveStatus.value.estopLatched || effectiveStatus.value.thermalTripped)),
     );
 
-    function applyFreshStatus(next: HardwareSafetyStatus) {
+    function applyFreshStatus(next: HardwareSafetyStatus, forceAccept = false) {
+        if (!forceAccept && typeof next.stateVersion === 'number' && next.stateVersion < lastAppliedStateVersion) {
+            return;
+        }
+        if (typeof next.stateVersion === 'number') {
+            lastAppliedStateVersion = Math.max(lastAppliedStateVersion, next.stateVersion);
+        }
+        if (typeof next.safetyEpoch === 'number' && next.safetyEpoch > localSafetyEpoch.value) {
+            localSafetyEpoch.value = next.safetyEpoch;
+        }
         const now = Date.now();
         status.value = next;
         lastKnownStatus.value = next;
@@ -65,8 +76,13 @@ export function createSafetyController() {
     }
 
     async function refreshSafetyStatus(): Promise<void> {
+        const pollStartEpoch = localSafetyEpoch.value;
         try {
             const next = await fetchSafetyStatus();
+            // Do not let a pre-E-STOP in-flight poll overwrite a newer E-STOP epoch
+            if (localSafetyEpoch.value !== pollStartEpoch && !next.estopLatched && !next.thermalTripped) {
+                return;
+            }
             applyFreshStatus(next);
         } catch (err) {
             lastPollError.value = formatApiError(err);
@@ -79,6 +95,7 @@ export function createSafetyController() {
         localCleanupFn?: () => Promise<void>,
     ): Promise<boolean> {
         if (estopInFlight.value) return false;
+        localSafetyEpoch.value += 1;
         estopInFlight.value = true;
         safetyBusy.value = true;
         clearError.value = null;
@@ -185,6 +202,7 @@ export function createSafetyController() {
         lastSuccessMs,
         lastPollError,
         latchTimestampMs,
+        localSafetyEpoch,
         isLatched,
         safetyBusy,
         estopInFlight,

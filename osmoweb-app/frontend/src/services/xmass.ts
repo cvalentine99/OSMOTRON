@@ -112,6 +112,9 @@ export interface XmassCalAuditResult {
 }
 
 export interface XmassBoardState {
+    stateVersion?: number;
+    safetyEpoch?: number;
+    lastCommandId?: string | null;
     mode: 'hardware' | 'standby';
     hardwareDetectedCount: number;
     detectedNodes: string[];
@@ -139,6 +142,7 @@ export interface XmassBoardState {
         channel: 'rx' | 'tx';
         source: 'xmass';
         fps: number;
+        sessionId?: string | null;
     };
     lastCommandPreview: string;
     commandHistory: XmassCommandLogEntry[];

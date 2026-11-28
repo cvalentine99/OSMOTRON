@@ -40,6 +40,11 @@ export interface UsdrLiveSensors {
 }
 
 export interface UsdrStateResponse {
+    stateVersion?: number;
+    safetyEpoch?: number;
+    lastCommandId?: string | null;
+    sessionId?: string | null;
+    canonicalDeviceId?: string | null;
     status: UsdrRxStatus;
     txCapable: false;
     pid: number | null;
@@ -75,7 +80,9 @@ export async function discoverUsdrHardware(): Promise<UsdrStateResponse> {
     return apiFetch('/api/v1/usdr/discover', { method: 'POST' }) as Promise<UsdrStateResponse>;
 }
 
-export async function updateUsdrConfig(payload: Partial<UsdrPassiveConfig>): Promise<UsdrStateResponse> {
+export async function updateUsdrConfig(
+    payload: Partial<UsdrPassiveConfig> & { expectedVersion?: number; commandId?: string },
+): Promise<UsdrStateResponse> {
     return apiFetch('/api/v1/usdr/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },

@@ -17,7 +17,17 @@ export interface SafetyAuditEvent {
     message: string;
 }
 
+export interface SafetyHandlerErrorRecord {
+    handler: string;
+    error: string;
+}
+
 export interface HardwareSafetyStatus {
+    stateVersion?: number;
+    safetyEpoch?: number;
+    estopInProgress?: boolean;
+    lastEstopAt?: string | null;
+    lastHandlerErrors?: SafetyHandlerErrorRecord[];
     safeRxOnly: boolean;
     maxTxGainDb: number;
     thermalWarnC: number;

@@ -205,7 +205,15 @@ function setWsState(next: SpectrumWsState) {
     emit('ws-state-change', next);
 }
 
-function applyState(next: UsdrStateResponse, forceSync = false, skipConfigInputs = false) {
+let lastAppliedStateVersion = 0;
+
+function applyState(next: UsdrStateResponse, forceSync = false, skipConfigInputs = false, forceReconcile = false) {
+    if (!forceReconcile && typeof next.stateVersion === 'number' && next.stateVersion < lastAppliedStateVersion) {
+        return;
+    }
+    if (typeof next.stateVersion === 'number') {
+        lastAppliedStateVersion = Math.max(lastAppliedStateVersion, next.stateVersion);
+    }
     state.value = next;
     lastStateReceiptMs.value = Date.now();
     if (!skipConfigInputs) {
@@ -239,7 +247,7 @@ async function loadState() {
     errorMsg.value = null;
     try {
         const next = await fetchUsdrState();
-        applyState(next, true);
+        applyState(next, true, false, true);
         emit('poll-error', null);
     } catch (err) {
         const msg = formatApiError(err);
@@ -258,7 +266,7 @@ async function handleDiscover() {
     errorMsg.value = null;
     try {
         const next = await discoverUsdrHardware();
-        applyState(next, true);
+        applyState(next, true, false, true);
         emit('poll-error', null);
     } catch (err) {
         const msg = formatApiError(err);
@@ -285,7 +293,12 @@ async function patchConfig(patch: Partial<UsdrPassiveConfig>) {
         bwInputMhz.value = (patch.bandwidthHz / 1_000_000).toFixed(1);
     }
 
-    const execute = () => updateUsdrConfig(patch);
+    const payload = {
+        ...patch,
+        ...(typeof state.value?.stateVersion === 'number' ? { expectedVersion: state.value.stateVersion } : {}),
+        commandId: `usdr-cfg-${gen}-${Date.now()}`,
+    };
+    const execute = () => updateUsdrConfig(payload);
 
     if (props.commandController) {
         configStatusNote.value = { status: 'pending', detail: 'Applying tuning configuration...' };
@@ -299,7 +312,7 @@ async function patchConfig(patch: Partial<UsdrPassiveConfig>) {
                     if (gen !== configGeneration.value) return;
                     applyState(res, true);
                     configStatusNote.value = {
-                        status: res.liveSensors ? 'acknowledged' : 'acknowledged',
+                        status: 'acknowledged',
                         detail: res.liveSensors
                             ? `Accepted ${formatFreqMhz(res.config.centerFreqHz)} · ${formatSampleRate(res.config.sampleRateHz)}`
                             : `Accepted by backend (${formatFreqMhz(res.config.centerFreqHz)} · ${formatSampleRate(res.config.sampleRateHz)}) — awaiting hardware readback`,
@@ -311,6 +324,8 @@ async function patchConfig(patch: Partial<UsdrPassiveConfig>) {
                     configStatusNote.value = { status: 'rejected', detail: msg };
                     if (isAuthFailureError(msg)) {
                         emit('auth-expired', msg);
+                    } else if (/\b409\b|stale|version|conflict/i.test(msg)) {
+                        void loadState();
                     }
                 },
             },
@@ -330,6 +345,8 @@ async function patchConfig(patch: Partial<UsdrPassiveConfig>) {
         errorMsg.value = msg;
         if (isAuthFailureError(err)) {
             emit('auth-expired', msg);
+        } else if (/\b409\b|stale|version|conflict/i.test(msg)) {
+            void loadState();
         }
     }
 }

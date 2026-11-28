@@ -505,7 +505,10 @@ function handleSpectrumMouseLeave() {
 
 function buildSnapshotHeaderText(): string {
     const df = displayedFrame.value;
-    const dev = df?.deviceIdentity || props.session.deviceIdentity || 'Unavailable';
+    const dev = df?.canonicalDeviceId || df?.deviceIdentity || props.session.canonicalDeviceId || props.session.deviceIdentity || 'Unavailable';
+    const sess = df?.sessionId || props.session.sessionId || 'no-session';
+    const seqTag = df?.frameSeq !== null && df?.frameSeq !== undefined ? `SEQ=${df.frameSeq}` : `UISEQ=${df?.seq ?? 0}`;
+    const calTag = df ? (df.calibrated ? `${df.amplitudeUnit} CAL` : `${df.amplitudeUnit} UNCAL`) : 'dBFS UNCAL';
     const dir = df ? df.direction : effectiveChannel.value.toUpperCase();
     const fc = formatFreqMhz(df ? df.centerFreqHz : displayCenterFreqHz.value);
     const fs = formatSampleRate(df ? df.sampleRateHz : displaySampleRateHz.value);
@@ -514,7 +517,7 @@ function buildSnapshotHeaderText(): string {
     const metrics = df
         ? `PEAK ${df.frame.peakDbfs.toFixed(1)} dBFS | FLOOR ${df.frame.noiseFloorDbfs.toFixed(1)} dBFS | SNR ${df.frame.snrDb.toFixed(1)} dB | CLIPS ${df.frame.clipCount}`
         : 'NO CAPTURED FRAME';
-    return `OSMOTRON // ${props.session.sourceLabel} (${dev}) [${statusLabel.value}] ${dir} FC=${fc} FS=${fs} ACQ=${acq} RX=${rxT} | ${metrics}`;
+    return `OSMOTRON // ${props.session.sourceLabel} (${dev}) [${statusLabel.value}] ${dir} SESS=${sess} ${seqTag} ${calTag} FC=${fc} FS=${fs} ACQ=${acq} RX=${rxT} | ${metrics}`;
 }
 
 function captureCompositePng(): string {
@@ -619,12 +622,22 @@ onMounted(() => {
                     </span>
                     <span>·</span>
                     <span :style="{ color: MUTED }">
-                        Dev: {{ displayedFrame?.deviceIdentity || session.deviceIdentity || 'Unavailable' }}
+                        Dev: {{ displayedFrame?.canonicalDeviceId || displayedFrame?.deviceIdentity || session.canonicalDeviceId || session.deviceIdentity || 'Unavailable' }}
                     </span>
                     <span>·</span>
                     <span :style="{ color: MUTED }">
                         Dir: {{ displayedFrame ? displayedFrame.direction : effectiveChannel.toUpperCase() }}
                     </span>
+                    <span>·</span>
+                    <span :style="{ color: MUTED }">
+                        Scale: {{ displayedFrame ? (displayedFrame.calibrated ? `${displayedFrame.amplitudeUnit} (calibrated)` : `${displayedFrame.amplitudeUnit} (uncalibrated)`) : 'dBFS (uncalibrated)' }}
+                    </span>
+                    <template v-if="displayedFrame && displayedFrame.frameSeq !== null">
+                        <span>·</span>
+                        <span :style="{ color: MUTED }">
+                            Seq: #{{ displayedFrame.frameSeq }}
+                        </span>
+                    </template>
                     <span>·</span>
                     <span :style="{ color: MUTED }">
                         Acq: {{ displayedFrame ? formatClockTime(displayedFrame.acquisitionTimestampMs) : 'Unavailable' }}

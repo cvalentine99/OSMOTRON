@@ -175,7 +175,15 @@ const polarVectors = computed<
     });
 });
 
-function applyNewState(next: XmassBoardState) {
+let lastAppliedStateVersion = 0;
+
+function applyNewState(next: XmassBoardState, forceReconcile = false) {
+    if (!forceReconcile && typeof next.stateVersion === 'number' && next.stateVersion < lastAppliedStateVersion) {
+        return;
+    }
+    if (typeof next.stateVersion === 'number') {
+        lastAppliedStateVersion = Math.max(lastAppliedStateVersion, next.stateVersion);
+    }
     state.value = next;
     if (!next.p1.rfEn && (next.p1.rfLbSw === 1 || next.calPath !== 0 || next.p1.rfNoiseEn)) {
         paShieldConfirmed.value = false;
@@ -188,7 +196,7 @@ async function loadState() {
     loading.value = true;
     errorMsg.value = null;
     try {
-        applyNewState(await fetchXmassState());
+        applyNewState(await fetchXmassState(), true);
         emit('poll-error', null);
     } catch (err) {
         const msg = formatApiError(err);
@@ -237,15 +245,24 @@ async function handleDiscover() {
 async function patchBoard(payload: Record<string, unknown>) {
     errorMsg.value = null;
     const gen = ++boardConfigGen.value;
+    const body = {
+        ...payload,
+        ...(typeof state.value?.stateVersion === 'number' ? { expectedVersion: state.value.stateVersion } : {}),
+        commandId: `xmass-board-${gen}-${Date.now()}`,
+    };
     try {
-        const next = await updateXmassBoard(payload);
+        const next = await updateXmassBoard(body);
         if (gen !== boardConfigGen.value) return;
         applyNewState(next);
     } catch (err) {
         if (gen !== boardConfigGen.value) return;
         const msg = formatApiError(err);
         errorMsg.value = msg;
-        if (isAuthFailureError(err)) emit('auth-expired', msg);
+        if (isAuthFailureError(err)) {
+            emit('auth-expired', msg);
+        } else if (/\b409\b|stale|version|conflict/i.test(msg)) {
+            void loadState();
+        }
     }
 }
 
@@ -253,15 +270,24 @@ async function patchSlot(slot: XmassSlotId, payload: Record<string, unknown>) {
     errorMsg.value = null;
     const gen = (slotConfigGen.get(slot) ?? 0) + 1;
     slotConfigGen.set(slot, gen);
+    const body = {
+        ...payload,
+        ...(typeof state.value?.stateVersion === 'number' ? { expectedVersion: state.value.stateVersion } : {}),
+        commandId: `xmass-slot-${slot}-${gen}-${Date.now()}`,
+    };
     try {
-        const next = await updateXmassSlot(slot, payload);
+        const next = await updateXmassSlot(slot, body);
         if (gen !== slotConfigGen.get(slot)) return;
         applyNewState(next);
     } catch (err) {
         if (gen !== slotConfigGen.get(slot)) return;
         const msg = formatApiError(err);
         errorMsg.value = msg;
-        if (isAuthFailureError(err)) emit('auth-expired', msg);
+        if (isAuthFailureError(err)) {
+            emit('auth-expired', msg);
+        } else if (/\b409\b|stale|version|conflict/i.test(msg)) {
+            void loadState();
+        }
     }
 }
 

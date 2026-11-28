@@ -28,7 +28,7 @@ import type {
     AiSeverity,
     AiStatusResult,
 } from '@/services/aiCopilot';
-import { formatClockTime, formatFreqMhz, formatSampleRate } from '@/lib/telemetryFormat';
+import { formatClockTime, formatFreqMhz, formatSampleRate, redactSensitiveText } from '@/lib/telemetryFormat';
 import type {
     CopilotActionExecutionRequest,
     CopilotActionOutcome,
@@ -254,17 +254,32 @@ async function runAnalysis(opts?: { evidenceOverride?: EvidenceAttachment; prese
     localStagedEvidence.value = frozenEvidence;
 
     const imageToSend = attachSnapshot.value ? (frozenEvidence.imageDataUrl ?? undefined) : undefined;
-    const promptText = customPrompt.value.trim();
+    const rawPromptText = customPrompt.value.trim();
+    const promptRedactionReport = {
+        redactedFields: [...frozenEvidence.redactionReport.redactedFields],
+        strippedRawPayloads: frozenEvidence.redactionReport.strippedRawPayloads,
+        redactedCount: frozenEvidence.redactionReport.redactedCount,
+    };
+    const promptText = rawPromptText
+        ? redactSensitiveText(rawPromptText, promptRedactionReport, 'prompt')
+        : '';
 
-    // Scoped history: include only prior records from the SAME source & session
+    // Scoped history: include only prior records from the SAME source & session, redacted before transit
     const history = records.value
         .filter((r) => r.originSourceKey === frozenEvidence.originSourceKey && r.originSessionId === frozenEvidence.originSessionId)
         .slice(0, 4)
         .reverse()
-        .flatMap((rec) => [
-            { role: 'user' as const, content: `[${rec.preset}] ${rec.prompt}` },
-            { role: 'assistant' as const, content: JSON.stringify(rec.result.triage) },
+        .flatMap((rec, idx) => [
+            { role: 'user' as const, content: redactSensitiveText(`[${rec.preset}] ${rec.prompt}`, promptRedactionReport, `history[${idx * 2}]`) },
+            { role: 'assistant' as const, content: redactSensitiveText(JSON.stringify(rec.result.triage), promptRedactionReport, `history[${idx * 2 + 1}]`) },
         ]);
+
+    if (promptRedactionReport.redactedCount !== frozenEvidence.redactionReport.redactedCount) {
+        localStagedEvidence.value = {
+            ...frozenEvidence,
+            redactionReport: promptRedactionReport,
+        };
+    }
 
     try {
         const result = await analyzeRfWithAi({

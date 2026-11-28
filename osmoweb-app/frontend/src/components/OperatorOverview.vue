@@ -57,7 +57,7 @@ const selectedSource = computed<OperatorSourceDescriptor | null>(
 );
 
 const availableHardwareCount = computed(() =>
-    props.sources.filter((s) => s.deviceIdentity !== null).length,
+    props.sources.filter((s) => s.hardwareBacked).length,
 );
 
 function freshnessColor(freshness: OperatorSourceDescriptor['freshness']): string {
@@ -188,6 +188,13 @@ function alertColor(sev: AttentionAlert['severity']): string {
                                     {{ src.runState.toUpperCase() }} · {{ src.freshness.toUpperCase() }}
                                 </span>
                                 <span
+                                    v-if="!src.hardwareBacked && src.deviceIdentity"
+                                    class="status-pill font-mono"
+                                    :style="tintStyle(MUTED, 10, 24)"
+                                >
+                                    SOFTWARE LOOPBACK
+                                </span>
+                                <span
                                     v-if="src.claimOwner"
                                     class="status-pill font-mono"
                                     :style="tintStyle(src.claimState === 'claimed_peer' ? ORANGE : CYAN, 10, 24)"
@@ -196,8 +203,8 @@ function alertColor(sev: AttentionAlert['severity']): string {
                                 </span>
                             </div>
                             <div class="text-[11px] font-mono flex flex-wrap items-center gap-x-2.5 gap-y-0.5" :style="{ color: MUTED }">
-                                <span :style="{ color: src.deviceIdentity ? SECONDARY_INK : AMBER }">
-                                    {{ src.deviceIdentity || 'Hardware absent' }}
+                                <span :style="{ color: src.hardwareBacked ? SECONDARY_INK : AMBER }">
+                                    {{ src.canonicalDeviceId || src.deviceIdentity || 'Hardware absent' }}
                                 </span>
                                 <span>·</span>
                                 <span>{{ src.summaryLine }}</span>

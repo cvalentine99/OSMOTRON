@@ -1,5 +1,6 @@
 import { markRaw, reactive } from 'vue';
 import type { SpectrumChannel, SpectrumFrame } from '@osmoweb/frontend-core/osmo';
+import { sanitizeAcquisitionTimestampMs } from '@/lib/hardwareIdentity';
 import type { CapturedSpectrumFrame, OperatorSourceKey } from '@/types/console';
 
 const MAX_HISTORY_FRAMES = 160;
@@ -9,7 +10,9 @@ export type SpectrumWsState = 'idle' | 'connecting' | 'connected' | 'disconnecte
 export interface SourceSpectrumSession {
     sourceKey: OperatorSourceKey;
     sourceLabel: string;
+    canonicalDeviceId: string | null;
     deviceIdentity: string | null;
+    bus: string | null;
     sessionId: string | null;
     rxOnly: boolean;
     running: boolean;
@@ -32,8 +35,15 @@ export interface SourceSpectrumSession {
 
 export interface IngestFrameOptions {
     sourceLabel?: string;
+    canonicalDeviceId?: string | null;
     deviceIdentity?: string | null;
+    bus?: string | null;
     sessionId?: string | null;
+    frameSeq?: number | null;
+    amplitudeUnit?: 'dBFS' | 'dBm';
+    calibrated?: boolean;
+    acquisitionTimestampMs?: number | null;
+    serverEmitTimestampMs?: number | null;
     uiReceiptTimestampMs?: number;
 }
 
@@ -55,7 +65,9 @@ function createEmptySession(
     return reactive({
         sourceKey,
         sourceLabel,
+        canonicalDeviceId: null,
         deviceIdentity: null,
+        bus: null,
         sessionId: null,
         rxOnly,
         running: false,
@@ -105,7 +117,9 @@ export function createSpectrumStore() {
         sourceKey: OperatorSourceKey,
         patch: {
             sourceLabel?: string;
+            canonicalDeviceId?: string | null;
             deviceIdentity?: string | null;
+            bus?: string | null;
             sessionId?: string | null;
             configuredCenterFreqHz?: number | null;
             configuredTxFreqHz?: number | null;
@@ -115,7 +129,9 @@ export function createSpectrumStore() {
     ): SourceSpectrumSession {
         const s = ensureSession(sourceKey);
         if (patch.sourceLabel !== undefined) s.sourceLabel = patch.sourceLabel;
+        if (patch.canonicalDeviceId !== undefined) s.canonicalDeviceId = patch.canonicalDeviceId;
         if (patch.deviceIdentity !== undefined) s.deviceIdentity = patch.deviceIdentity;
+        if (patch.bus !== undefined) s.bus = patch.bus;
         if (patch.sessionId !== undefined) s.sessionId = patch.sessionId;
         if (patch.configuredCenterFreqHz !== undefined) s.configuredCenterFreqHz = patch.configuredCenterFreqHz;
         if (patch.configuredTxFreqHz !== undefined) s.configuredTxFreqHz = patch.configuredTxFreqHz;
@@ -146,12 +162,23 @@ export function createSpectrumStore() {
 
     function ingestFrame(
         sourceKey: OperatorSourceKey,
-        rawFrame: SpectrumFrame,
+        rawFrame: SpectrumFrame & {
+            canonicalDeviceId?: string | null;
+            bus?: string | null;
+            sessionId?: string | null;
+            frameSeq?: number;
+            amplitudeUnit?: 'dBFS' | 'dBm';
+            calibrated?: boolean;
+            acquisitionTimestampMs?: number | null;
+            serverEmitTimestampMs?: number | null;
+        },
         opts: IngestFrameOptions = {},
     ): CapturedSpectrumFrame {
         const s = ensureSession(sourceKey);
         if (opts.sourceLabel !== undefined) s.sourceLabel = opts.sourceLabel;
+        if (opts.canonicalDeviceId !== undefined) s.canonicalDeviceId = opts.canonicalDeviceId;
         if (opts.deviceIdentity !== undefined) s.deviceIdentity = opts.deviceIdentity;
+        if (opts.bus !== undefined) s.bus = opts.bus;
         if (opts.sessionId !== undefined) s.sessionId = opts.sessionId;
 
         const binsCopy = markRaw(new Float32Array(rawFrame.binsDb));
@@ -160,17 +187,25 @@ export function createSpectrumStore() {
             binsDb: binsCopy,
         });
 
-        const acqMs =
-            typeof rawFrame.timestampMs === 'number' && Number.isFinite(rawFrame.timestampMs) && rawFrame.timestampMs > 0
-                ? rawFrame.timestampMs
-                : null;
+        const acqRaw = opts.acquisitionTimestampMs !== undefined
+            ? opts.acquisitionTimestampMs
+            : (rawFrame.acquisitionTimestampMs !== undefined ? rawFrame.acquisitionTimestampMs : rawFrame.timestampMs);
+        const acqMs = sanitizeAcquisitionTimestampMs(acqRaw);
+        const serverEmitMs = sanitizeAcquisitionTimestampMs(opts.serverEmitTimestampMs ?? rawFrame.serverEmitTimestampMs);
         const receiptMs = opts.uiReceiptTimestampMs ?? Date.now();
+        const canonicalDeviceId = opts.canonicalDeviceId ?? rawFrame.canonicalDeviceId ?? s.canonicalDeviceId ?? null;
         const deviceIdentity = opts.deviceIdentity ?? s.deviceIdentity ?? null;
-        const sessionId = opts.sessionId ?? s.sessionId ?? null;
+        const bus = opts.bus ?? rawFrame.bus ?? s.bus ?? null;
+        const sessionId = opts.sessionId ?? rawFrame.sessionId ?? s.sessionId ?? null;
+        const frameSeq = typeof (opts.frameSeq ?? rawFrame.frameSeq) === 'number'
+            ? (opts.frameSeq ?? rawFrame.frameSeq ?? null)
+            : null;
+        const amplitudeUnit = opts.amplitudeUnit ?? rawFrame.amplitudeUnit ?? 'dBFS';
+        const calibrated = Boolean(opts.calibrated ?? rawFrame.calibrated ?? false);
         const channel: SpectrumChannel = rawFrame.channel === 'tx' ? 'tx' : 'rx';
         const tuningKey = buildTuningKey(
             sourceKey,
-            deviceIdentity,
+            canonicalDeviceId ?? deviceIdentity,
             channel,
             rawFrame.centerFreqHz,
             rawFrame.sampleRateHz,
@@ -180,14 +215,20 @@ export function createSpectrumStore() {
             frame: immutableFrame,
             sourceKey,
             sourceLabel: s.sourceLabel,
+            canonicalDeviceId,
             deviceIdentity,
+            bus,
             sessionId,
+            frameSeq,
+            amplitudeUnit,
+            calibrated,
             channel,
             direction: channel === 'tx' ? 'TX' : 'RX',
             source: rawFrame.source,
             centerFreqHz: rawFrame.centerFreqHz,
             sampleRateHz: rawFrame.sampleRateHz,
             acquisitionTimestampMs: acqMs,
+            serverEmitTimestampMs: serverEmitMs,
             uiReceiptTimestampMs: receiptMs,
             seq: ++seqCounter,
             tuningKey,

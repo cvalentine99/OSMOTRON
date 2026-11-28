@@ -224,7 +224,15 @@ const totalRfFaults = computed(() => {
     return s.rfLate + s.rfUnderflows + s.rfOverruns;
 });
 
-function applyState(next: LteStateResponse) {
+let lastAppliedStateVersion = 0;
+
+function applyState(next: LteStateResponse, forceReconcile = false) {
+    if (!forceReconcile && typeof next.stateVersion === 'number' && next.stateVersion < lastAppliedStateVersion) {
+        return;
+    }
+    if (typeof next.stateVersion === 'number') {
+        lastAppliedStateVersion = Math.max(lastAppliedStateVersion, next.stateVersion);
+    }
     state.value = next;
     emit('state-change', next);
 }
@@ -233,7 +241,7 @@ async function loadState() {
     loading.value = true;
     errorMsg.value = null;
     try {
-        applyState(await fetchLteState());
+        applyState(await fetchLteState(), true);
         emit('poll-error', null);
     } catch (err) {
         const msg = formatApiError(err);
@@ -249,7 +257,7 @@ async function handleDiscover() {
     loading.value = true;
     errorMsg.value = null;
     try {
-        applyState(await discoverLteHardware());
+        applyState(await discoverLteHardware(), true);
         noticeMsg.value = 'Re-probed Wavelet SoapyUSDR hardware & EPC SCTP :36412 status.';
     } catch (err) {
         const msg = formatApiError(err);
@@ -264,8 +272,13 @@ async function patchConfig(patch: Partial<LteEnbConfig>, toast?: string) {
     errorMsg.value = null;
     noticeMsg.value = null;
     const gen = ++configGeneration.value;
+    const payload = {
+        ...patch,
+        ...(typeof state.value?.stateVersion === 'number' ? { expectedVersion: state.value.stateVersion } : {}),
+        commandId: `lte-cfg-${gen}-${Date.now()}`,
+    };
     try {
-        const next = await updateLteConfig(patch);
+        const next = await updateLteConfig(payload);
         if (gen !== configGeneration.value) return;
         applyState(next);
         if (patch.backend === 'soapy-usdr') {
@@ -276,7 +289,11 @@ async function patchConfig(patch: Partial<LteEnbConfig>, toast?: string) {
         if (gen !== configGeneration.value) return;
         const msg = formatApiError(err);
         errorMsg.value = msg;
-        if (isAuthFailureError(err)) emit('auth-expired', msg);
+        if (isAuthFailureError(err)) {
+            emit('auth-expired', msg);
+        } else if (/\b409\b|stale|version|conflict/i.test(msg)) {
+            void loadState();
+        }
     }
 }
 

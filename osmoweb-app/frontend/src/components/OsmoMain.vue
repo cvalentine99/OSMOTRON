@@ -76,6 +76,7 @@ import { createSessionResilience } from '@/composables/useSessionResilience';
 import { createSpectrumStore } from '@/composables/useSpectrumStore';
 import type { SpectrumWsState } from '@/composables/useSpectrumStore';
 import { computeGsmReadiness } from '@/lib/readiness';
+import { canonicalWaveletDeviceId, canonicalWebUsbDeviceId } from '@/lib/hardwareIdentity';
 import {
     formatAge,
     formatClockTime,
@@ -372,9 +373,15 @@ const sourceDescriptors = computed<OperatorSourceDescriptor[]>(() => {
                 : (deviceSelected.value ? 'idle' : 'unavailable');
 
     const lteBus = lteState.value?.config.backend === 'soapy-usdr' ? lteState.value.config.waveletBus : 'zmq://127.0.0.1:2000';
+    const lteHardwareDev = lteState.value?.config.backend === 'soapy-usdr'
+        ? (lteState.value?.waveletDevices.find((d) => d.bus === lteState.value?.config.waveletBus) ?? null)
+        : null;
     const lteDev = lteState.value?.config.backend === 'zmq-loopback'
         ? 'ZMQ Bench Loopback (0-RF)'
-        : (lteState.value?.waveletDevices.find((d) => d.bus === lteState.value?.config.waveletBus)?.label ?? null);
+        : (lteHardwareDev?.label ?? null);
+    const lteHardwareBacked = Boolean(lteState.value?.hardwareBacked ?? Boolean(lteHardwareDev));
+    const lteCanonicalId = lteState.value?.canonicalDeviceId
+        ?? (lteHardwareDev ? canonicalWaveletDeviceId(lteHardwareDev.bus, lteHardwareDev.serial) : null);
     const lteFreshness: OperatorSourceDescriptor['freshness'] = lteError.value || lteState.value?.status === 'error'
         ? 'error'
         : lteState.value === null
@@ -385,6 +392,7 @@ const sourceDescriptors = computed<OperatorSourceDescriptor[]>(() => {
 
     const xmassDet = xmassState.value?.hardwareDetectedCount ?? 0;
     const xmassSlot = xmassState.value?.spectrumStream.slot ?? 'B';
+    const xmassSlotCfg = xmassState.value?.slots.find((s) => s.slot === xmassSlot) ?? null;
     const xmassSess = spectrumStore.getSession(`xmass:${xmassSlot}` as OperatorSourceKey);
     const xmassFreshness: OperatorSourceDescriptor['freshness'] = xmassError.value
         ? 'error'
@@ -401,9 +409,11 @@ const sourceDescriptors = computed<OperatorSourceDescriptor[]>(() => {
             shortLabel: 'Passive RX',
             workspace: 'usdr',
             rxOnly: true,
+            hardwareBacked: Boolean(usdrDev),
+            canonicalDeviceId: usdrState.value?.canonicalDeviceId ?? (usdrDev ? canonicalWaveletDeviceId(usdrDev.bus, usdrDev.serial) : null),
             deviceIdentity: usdrDev ? `${usdrDev.label} (${usdrDev.serial || usdrDev.bus})` : null,
             bus: usdrBus,
-            sessionId: usdrState.value?.startedAt ?? null,
+            sessionId: usdrState.value?.sessionId ?? usdrState.value?.startedAt ?? null,
             connectionState: usdrDev ? 'connected' : (usdrState.value ? 'unavailable' : 'unknown'),
             claimState: usdrClaim ? (/usdr.*passive/i.test(usdrClaim) ? 'claimed_local' : 'claimed_peer') : 'unclaimed',
             claimOwner: usdrClaim,
@@ -426,6 +436,8 @@ const sourceDescriptors = computed<OperatorSourceDescriptor[]>(() => {
             shortLabel: '2G GSM BTS',
             workspace: 'gsm',
             rxOnly: false,
+            hardwareBacked: deviceSelected.value,
+            canonicalDeviceId: canonicalWebUsbDeviceId(device.value.vendorId, device.value.productId),
             deviceIdentity: deviceSelected.value ? (device.value.devName || 'WebUSB 3727:1001') : null,
             bus: deviceSelected.value ? 'webusb' : null,
             sessionId: btsInstanceId,
@@ -433,7 +445,7 @@ const sourceDescriptors = computed<OperatorSourceDescriptor[]>(() => {
             claimState: btsRunning.value ? 'claimed_local' : 'unclaimed',
             claimOwner: btsRunning.value ? '2G GSM WebUSB BTS' : null,
             runState: btsRunning.value ? 'running' : osmoError.value ? 'error' : 'idle',
-            verifiedState: workerReady.value ? 'verified' : 'unavailable',
+            verifiedState: deviceSelected.value && workerReady.value && btsRunning.value ? 'verified' : 'unavailable',
             freshness: gsmFreshness,
             centerFreqHz: rxFrequency.value !== undefined ? rxFrequency.value * 1000 : null,
             sampleRateHz: 1_083_333,
@@ -451,17 +463,19 @@ const sourceDescriptors = computed<OperatorSourceDescriptor[]>(() => {
             shortLabel: `xMASS ${xmassSlot}`,
             workspace: 'xmass',
             rxOnly: !(xmassState.value?.p1.rfEn),
+            hardwareBacked: xmassDet > 0,
+            canonicalDeviceId: xmassSlotCfg?.detected ? canonicalWaveletDeviceId(xmassSlotCfg.devicePath) : null,
             deviceIdentity: xmassDet > 0 ? `${xmassDet}/4 PCIe /dev/usdr*` : null,
             bus: xmassState.value ? `pci/dev/usdr${xmassSlot === 'A' ? 0 : xmassSlot === 'B' ? 1 : xmassSlot === 'C' ? 2 : 3}` : null,
-            sessionId: xmassState.value?.activeProfileId ?? null,
+            sessionId: xmassState.value?.spectrumStream.sessionId ?? null,
             connectionState: xmassDet > 0 ? 'connected' : (xmassState.value ? 'unavailable' : 'unknown'),
             claimState: xmassState.value?.spectrumStream.active ? 'claimed_local' : 'unclaimed',
             claimOwner: xmassState.value?.spectrumStream.active ? `xMASS Slot ${xmassSlot}` : null,
             runState: xmassState.value?.spectrumStream.active ? 'running' : 'idle',
             verifiedState: xmassState.value?.lastCalAudit ? 'verified' : 'unavailable',
             freshness: xmassFreshness,
-            centerFreqHz: xmassState.value?.slots.find((s) => s.slot === xmassSlot)?.rxFreqHz ?? null,
-            sampleRateHz: xmassState.value?.slots.find((s) => s.slot === xmassSlot)?.sampleRateHz ?? null,
+            centerFreqHz: xmassSlotCfg?.rxFreqHz ?? null,
+            sampleRateHz: xmassSlotCfg?.sampleRateHz ?? null,
             lastObservationMs: xmassSess.latestRxFrame?.acquisitionTimestampMs ?? null,
             lastReceiptMs: xmassSess.lastFrameReceiptMs,
             summaryLine: xmassState.value
@@ -476,14 +490,16 @@ const sourceDescriptors = computed<OperatorSourceDescriptor[]>(() => {
             shortLabel: '4G LTE',
             workspace: 'lte',
             rxOnly: lteState.value?.config.backend === 'zmq-loopback',
+            hardwareBacked: lteHardwareBacked,
+            canonicalDeviceId: lteCanonicalId,
             deviceIdentity: lteDev,
             bus: lteBus ?? null,
-            sessionId: lteState.value?.startedAt ?? null,
+            sessionId: lteState.value?.sessionId ?? lteState.value?.startedAt ?? null,
             connectionState: lteDev ? 'connected' : (lteState.value ? 'unavailable' : 'unknown'),
             claimState: lteState.value?.status === 'running' ? 'claimed_local' : 'unclaimed',
             claimOwner: lteState.value?.status === 'running' ? '4G LTE srsENB' : null,
             runState: lteState.value?.status === 'running' ? 'running' : lteState.value?.status === 'error' ? 'error' : 'idle',
-            verifiedState: lteState.value ? 'verified' : 'unavailable',
+            verifiedState: lteState.value?.waveletTelemetry ? 'verified' : 'unavailable',
             freshness: lteFreshness,
             centerFreqHz: lteState.value ? lteState.value.band.ulFreqMhz * 1_000_000 : null,
             sampleRateHz: lteState.value ? lteState.value.bandwidthBudget.sampleRateMsps * 1_000_000 : null,
@@ -801,6 +817,7 @@ const handleBtsToggle = async () => {
 
     let btsAllocated = false;
     const wasRunning = btsRunning.value;
+    const startSafetyEpoch = safety.localSafetyEpoch.value;
     try {
         if (wasRunning) {
             await stopAndReleaseBts();
@@ -810,6 +827,9 @@ const handleBtsToggle = async () => {
             throughputHistory.value = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
             const bts = await updateBts(getBtsUpdatePayload());
             btsAllocated = true;
+            if (safety.localSafetyEpoch.value !== startSafetyEpoch || safety.isLatched.value) {
+                throw new Error('GSM transceiver start aborted: Hardware E-STOP fired during allocation.');
+            }
             await osmoBtsTrx.configure({
                 vendorId: device.value.vendorId,
                 productId: device.value.productId,
@@ -817,7 +837,13 @@ const handleBtsToggle = async () => {
                 rxGain: rxGain.value,
                 txGain: txGain.value,
             });
+            if (safety.localSafetyEpoch.value !== startSafetyEpoch || safety.isLatched.value) {
+                throw new Error('GSM transceiver start aborted: Hardware E-STOP fired during configuration.');
+            }
             await osmoBtsTrx.start();
+            if (safety.localSafetyEpoch.value !== startSafetyEpoch || safety.isLatched.value) {
+                throw new Error('GSM transceiver start torn down: Hardware E-STOP fired while starting.');
+            }
             btsState.value = 'connected';
             spectrumStore.setSourceRunning('gsm-bts', true);
         }
@@ -862,16 +888,25 @@ const addLineToLogArea = (log: JournalLogItem) => {
 const handleGsmSpectrumFrame = (frame: SpectrumFrame) => {
     spectrumStore.ingestFrame('gsm-bts', frame, {
         sourceLabel: '2G GSM WebUSB BTS',
+        canonicalDeviceId: canonicalWebUsbDeviceId(device.value.vendorId, device.value.productId),
         deviceIdentity: deviceSelected.value ? (device.value.devName || 'WebUSB 3727:1001') : null,
+        bus: deviceSelected.value ? 'webusb' : null,
         sessionId: btsInstanceId,
+        amplitudeUnit: 'dBFS',
+        calibrated: false,
     });
 };
 
 const handleUsdrSpectrumFrame = (frame: SpectrumFrame, meta?: { deviceIdentity: string | null }) => {
+    const dev = usdrState.value?.devices.find((d) => d.bus === usdrState.value?.config.bus) ?? usdrState.value?.devices[0] ?? null;
     spectrumStore.ingestFrame('usdr-passive', frame, {
         sourceLabel: 'Wavelet uSDR Passive RX',
+        canonicalDeviceId: usdrState.value?.canonicalDeviceId ?? (dev ? canonicalWaveletDeviceId(dev.bus, dev.serial) : null),
         deviceIdentity: meta?.deviceIdentity ?? selectedSourceDescriptor.value.deviceIdentity,
-        sessionId: usdrState.value?.startedAt ?? null,
+        bus: usdrState.value?.config.bus || dev?.bus || null,
+        sessionId: usdrState.value?.sessionId ?? usdrState.value?.startedAt ?? null,
+        amplitudeUnit: 'dBFS',
+        calibrated: false,
     });
 };
 
@@ -881,8 +916,10 @@ const handleUsdrStateChange = (next: UsdrStateResponse) => {
     const dev = next.devices.find((d) => d.bus === next.config.bus) ?? next.devices[0] ?? null;
     spectrumStore.updateSourceConfig('usdr-passive', {
         sourceLabel: 'Wavelet uSDR Passive RX',
+        canonicalDeviceId: next.canonicalDeviceId ?? (dev ? canonicalWaveletDeviceId(dev.bus, dev.serial) : null),
         deviceIdentity: dev ? `${dev.label} (${dev.serial || dev.bus})` : null,
-        sessionId: next.startedAt,
+        bus: next.config.bus || dev?.bus || null,
+        sessionId: next.sessionId ?? next.startedAt,
         configuredCenterFreqHz: next.config.centerFreqHz,
         configuredSampleRateHz: next.config.sampleRateHz,
         rxOnly: true,
@@ -897,8 +934,10 @@ const handleXmassStateChange = (next: XmassBoardState) => {
     const slotCfg = next.slots.find((s) => s.slot === slotId);
     spectrumStore.updateSourceConfig(srcKey, {
         sourceLabel: `xMASS Slot ${slotId}`,
+        canonicalDeviceId: slotCfg?.detected ? canonicalWaveletDeviceId(slotCfg.devicePath) : null,
         deviceIdentity: slotCfg?.detected ? slotCfg.devicePath : null,
-        sessionId: next.activeProfileId,
+        bus: slotCfg?.detected ? `pci${slotCfg.devicePath}` : null,
+        sessionId: next.spectrumStream.sessionId ?? null,
         configuredCenterFreqHz: slotCfg?.rxFreqHz ?? null,
         configuredTxFreqHz: slotCfg?.txFreqHz ?? null,
         configuredSampleRateHz: slotCfg?.sampleRateHz ?? null,
@@ -940,13 +979,20 @@ function buildScopedRawTelemetry(
         spectrum: capturedFrame
             ? {
                 sourceKey: capturedFrame.sourceKey,
+                canonicalDeviceId: capturedFrame.canonicalDeviceId ?? 'Unavailable',
                 deviceIdentity: capturedFrame.deviceIdentity ?? 'Unavailable',
+                bus: capturedFrame.bus ?? 'Unavailable',
+                sessionId: capturedFrame.sessionId ?? 'Unavailable',
+                frameSeq: capturedFrame.frameSeq,
+                amplitudeUnit: capturedFrame.amplitudeUnit,
+                calibrated: capturedFrame.calibrated,
                 channel: capturedFrame.channel,
                 direction: capturedFrame.direction,
                 source: capturedFrame.source,
                 centerFreqHz: capturedFrame.centerFreqHz,
                 sampleRateHz: capturedFrame.sampleRateHz,
                 acquisitionTimestampMs: capturedFrame.acquisitionTimestampMs,
+                serverEmitTimestampMs: capturedFrame.serverEmitTimestampMs,
                 uiReceiptTimestampMs: capturedFrame.uiReceiptTimestampMs,
                 peakDbfs: Number(capturedFrame.frame.peakDbfs.toFixed(2)),
                 rmsDbfs: Number(capturedFrame.frame.rmsDbfs.toFixed(2)),
@@ -1246,6 +1292,7 @@ async function executeWorkerGainMutation(
     fn: () => Promise<void>,
 ): Promise<CopilotActionOutcome> {
     const startAt = Date.now();
+    const startSafetyEpoch = safety.localSafetyEpoch.value;
     lastWorkerParamEvent = null;
     const timeoutMs = 2500;
     let didTimeout = false;
@@ -1260,6 +1307,15 @@ async function executeWorkerGainMutation(
                 }, timeoutMs),
             ),
         ]);
+
+        if (safety.localSafetyEpoch.value !== startSafetyEpoch || safety.isLatched.value) {
+            return {
+                status: 'rejected',
+                message: 'Aborted: Hardware E-STOP fired while gain mutation was in flight.',
+                requestedValue: targetDb,
+                timestampMs: Date.now(),
+            };
+        }
 
         if (param === 'rx_gain') rxGain.value = targetDb;
         else txGain.value = targetDb;
@@ -1346,6 +1402,7 @@ const connectXmassSpectrumWs = () => {
             if (msg?.type === 'SPECTRUM_FRAME' && msg.frame && Array.isArray(msg.frame.binsDb)) {
                 const slot = xmassState.value?.spectrumStream.slot ?? 'B';
                 const targetKey = `xmass:${slot}` as OperatorSourceKey;
+                const slotCfg = xmassState.value?.slots.find((s) => s.slot === slot);
                 spectrumStore.ingestFrame(
                     targetKey,
                     {
@@ -1354,8 +1411,12 @@ const connectXmassSpectrumWs = () => {
                     },
                     {
                         sourceLabel: `xMASS Slot ${slot}`,
-                        deviceIdentity: xmassState.value?.slots.find((s) => s.slot === slot)?.devicePath ?? null,
-                        sessionId: xmassState.value?.activeProfileId ?? null,
+                        canonicalDeviceId: slotCfg?.detected ? canonicalWaveletDeviceId(slotCfg.devicePath) : null,
+                        deviceIdentity: slotCfg?.devicePath ?? null,
+                        bus: slotCfg?.devicePath ? `pci${slotCfg.devicePath}` : null,
+                        sessionId: xmassState.value?.spectrumStream.sessionId ?? null,
+                        amplitudeUnit: 'dBFS',
+                        calibrated: false,
                     },
                 );
             }
@@ -1429,7 +1490,11 @@ const handleStreamMeterUpdate = (state: Readonly<StreamMeterState>) => {
     streamSkipped.value = state.skipped;
     streamRealigned.value = state.realigned;
     usbErrors.value = state.errors;
-    gsmLastObservationMs.value = Date.now();
+    if (deviceSelected.value && btsRunning.value && (state.is_up || state.downloaded > 0 || state.uploaded > 0)) {
+        gsmLastObservationMs.value = Date.now();
+    } else if (!deviceSelected.value) {
+        gsmLastObservationMs.value = null;
+    }
 
     const totalNow = state.downloaded + state.uploaded;
     const delta = Math.max(0, totalNow - lastTotalBytes);
@@ -1502,10 +1567,14 @@ watch(btsRunning, (running) => {
 
 // Independent backend-first Hardware E-STOP dispatch (Case D & T10)
 async function handleHardwareEstop() {
-    const localStop = btsRunning.value
+    const localStop = btsRunning.value || osmoBusy.value
         ? () => stopAndReleaseBts()
         : undefined;
     await safety.dispatchEmergencyStop('Operator triggered Top-Bar Hardware E-STOP', localStop);
+    // Reconcile backend RF deck states read-only after E-STOP settles
+    void usdrDeckRef.value?.refreshState();
+    void lteDeckRef.value?.refreshState();
+    void xmassDeckRef.value?.refreshState();
 }
 
 async function handleConfirmLatchClear() {
