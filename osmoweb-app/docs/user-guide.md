@@ -55,8 +55,9 @@ Each RF source (`usdr-passive`, `gsm-bts`, `lte-enb`, `xmass:A`..`D`) maintains 
   - `LAST FRAME` — Stream stopped while holding the last rendered frame.
   - `IDLE` — No active acquisition and no retained frames.
 - **Provenance & Pending Tuning**:
-  - Trace, waterfall, cursor hover readout, exported PNG banner, and Copilot attachment all bind strictly to `displayedFrame` (source, direction `RX`/`TX`, device identity, center frequency, sample rate, acquisition timestamp, and UI receipt timestamp).
-  - Reconfiguring frequency or sample rate while paused or after stopping shows a separate **Pending tuning** indicator without relabeling `displayedFrame`.
+  - Trace, waterfall, cursor hover readout, exported PNG banner, and Copilot attachment all bind strictly to `displayedFrame` (source, direction `RX`/`TX`, canonical device ID such as `wavelet:usb@1/4:<serial>` or `webusb:<vid>:<pid>`, session ID, backend `Seq: #N`, explicit amplitude scale `dBFS (uncalibrated)`, center frequency, sample rate, acquisition timestamp or `Acq: Unavailable` when unprovided, and UI receipt timestamp).
+  - Software loopback links (such as LTE ZMQ bench loopback) are explicitly labeled `SOFTWARE LOOPBACK` and are never counted toward physical hardware-backed RF devices.
+  - Reconfiguring frequency or sample rate while paused or after stopping shows a separate **Pending tuning** indicator without relabeling `displayedFrame`. When concurrent edits occur across tabs or clients, stale mutations fail with HTTP `409 Conflict` and trigger an authoritative read-only state sync rather than silent overwrite or auto-retry.
   - Waterfall history (bounded at 160 frames) and peak-hold curves are keyed by `(sourceKey, deviceIdentity, channel, centerFreqHz, sampleRateHz)` so switching between sources preserves each source's trace and history without cross-contamination.
 
 ### 3. 2G GSM BTS (`WebUSB` + WASM Pthreads)
@@ -73,7 +74,7 @@ Each RF source (`usdr-passive`, `gsm-bts`, `lte-enb`, `xmass:A`..`D`) maintains 
 
 ### 5. Nemotron 3.5 Super VL · RF Copilot & Contextual Return
 
-- **Immutable Redacted Evidence** — Launching **Snap & Analyze** or **Call Flow RCA (VL)** freezes an `EvidenceAttachment` containing the canvas snapshot, provenance header, `capturedFrame` metadata, and telemetry redacted via `redactCopilotTelemetry` (masking subscriber `IMSI`/`MSISDN`/`IMEI`/`TMSI`, `Ki`/`OPc`/auth tokens, and stripping raw hex payloads, while displaying redaction counts).
+- **Immutable Redacted Evidence (Frontend + Server-Side Defense-in-Depth)** — Launching **Snap & Analyze** or **Call Flow RCA (VL)** freezes an `EvidenceAttachment` containing the canvas snapshot, provenance header, `capturedFrame` metadata, and telemetry redacted via `redactCopilotTelemetry` / `redactSensitiveText` (masking subscriber `IMSI`/`MSISDN`/`IMEI`/`TMSI` including hyphenated or Unicode-obfuscated variants, `Ki`/`OPc`/JWT/PEM/URL credentials, and stripping raw/spaced hex payloads across telemetry, custom prompts, and chat history). The backend `AiCopilotService` independently re-redacts all incoming fields before sending to the local LLM endpoint.
 - **Resilience on Endpoint Failure** — If `/api/v1/ai/analyze` fails (e.g. HTTP `502` or local model offline), the captured image, provenance metadata, and redaction summary remain intact on screen. Newer frames arriving on WebSockets never relabel a staged attachment.
 - **Contextual Return** — The **Return** button (`Return to <Origin Workspace> · <Source>`) restores the originating workspace, selected source, and Signaling filter/search/selected-frame state with zero backend mutation calls.
 - **Advisory & Verified Action Lifecycle** — Copilot remains advisory by default:

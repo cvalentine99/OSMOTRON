@@ -102,6 +102,11 @@ export function makeDefaultFixtureState() {
             clearHttpStatus: 200,
             delayMs: 0,
             status: {
+                stateVersion: 1,
+                safetyEpoch: 0,
+                estopInProgress: false,
+                lastEstopAt: null,
+                lastHandlerErrors: [],
                 safeRxOnly: true,
                 maxTxGainDb: 0,
                 thermalWarnC: 68,
@@ -120,8 +125,14 @@ export function makeDefaultFixtureState() {
         usdr: {
             stateHttpStatus: 200,
             configDelayMs: 0,
+            enforceExpectedVersion: false,
             nextConfigOverrides: [],
             state: {
+                stateVersion: 1,
+                safetyEpoch: 0,
+                lastCommandId: null,
+                sessionId: null,
+                canonicalDeviceId: null,
                 status: 'stopped',
                 txCapable: false,
                 pid: null,
@@ -474,6 +485,9 @@ export async function startOfflineHarness(options = {}) {
                 const reason = body?.reason || 'Operator triggered Hardware E-STOP';
                 fixtures.safety.status = {
                     ...fixtures.safety.status,
+                    stateVersion: (fixtures.safety.status.stateVersion ?? 1) + 1,
+                    safetyEpoch: (fixtures.safety.status.safetyEpoch ?? 0) + 1,
+                    lastEstopAt: new Date().toISOString(),
                     estopLatched: true,
                     tripReason: reason,
                     txAllowed: false,
@@ -497,6 +511,7 @@ export async function startOfflineHarness(options = {}) {
                 }
                 fixtures.safety.status = {
                     ...fixtures.safety.status,
+                    stateVersion: (fixtures.safety.status.stateVersion ?? 1) + 1,
                     estopLatched: false,
                     thermalTripped: false,
                     tripReason: null,
@@ -536,11 +551,26 @@ export async function startOfflineHarness(options = {}) {
                 if (override?.status && override.status !== 200) {
                     return sendJson(res, override.status, { statusCode: override.status, message: override.message || 'Config update rejected' });
                 }
+                if (
+                    fixtures.usdr.enforceExpectedVersion
+                    && body?.expectedVersion !== undefined
+                    && Number(body.expectedVersion) !== fixtures.usdr.state.stateVersion
+                ) {
+                    return sendJson(res, 409, {
+                        statusCode: 409,
+                        code: 'STALE_STATE_VERSION',
+                        currentStateVersion: fixtures.usdr.state.stateVersion,
+                        message: `Stale uSDR command rejected (expected ${body.expectedVersion}, current ${fixtures.usdr.state.stateVersion})`,
+                    });
+                }
+                const { expectedVersion: _ev, commandId: cmdId, ...cleanBody } = body || {};
                 const nextCfg = override?.configPatch
                     ? { ...fixtures.usdr.state.config, ...override.configPatch }
-                    : { ...fixtures.usdr.state.config, ...(body || {}) };
+                    : { ...fixtures.usdr.state.config, ...cleanBody };
                 fixtures.usdr.state = {
                     ...fixtures.usdr.state,
+                    stateVersion: (fixtures.usdr.state.stateVersion ?? 1) + 1,
+                    lastCommandId: cmdId ?? null,
                     config: nextCfg,
                     totalRxGainDb: (nextCfg.lnaDb ?? 0) + (nextCfg.vga1Db ?? 0) + (nextCfg.vga2Db ?? 0),
                 };
@@ -790,6 +820,8 @@ export async function startOfflineHarness(options = {}) {
                 workerMode: initCfg.workerMode || 'ready', // 'ready' | 'init-fail' | 'init-pending'
                 closeMode: initCfg.closeMode || 'ok',     // 'ok' | 'reject' | 'hang'
                 gainMode: initCfg.gainMode || 'verify',   // 'verify' | 'ack-only' | 'mismatch' | 'reject' | 'timeout'
+                openBtsDelayMs: Number(initCfg.openBtsDelayMs || 0),
+                gainDelayMs: Number(initCfg.gainDelayMs || 10),
                 usbPresent: Boolean(initCfg.usbPresent),
                 postedMessages: [],
                 workerErrors: [],
@@ -877,7 +909,7 @@ export async function startOfflineHarness(options = {}) {
                                 });
                             }
                             this.emitMessage({ type: 'SET_PARAMETER', id: msg.id, res: 'ok', ret: undefined });
-                        }, 10);
+                        }, state.gainDelayMs);
                         return;
                     }
                     if (msg.type === 'GET_PARAMETER') {
@@ -893,9 +925,10 @@ export async function startOfflineHarness(options = {}) {
                         }, 10);
                         return;
                     }
+                    const delay = (msg.type === 'OPEN_BTS' || msg.type === 'OPEN_USB') && state.openBtsDelayMs > 0 ? state.openBtsDelayMs : 10;
                     setTimeout(() => {
                         this.emitMessage({ type: msg.type, id: msg.id, res: 'ok', ret: msg.type === 'OPEN_USB' ? 1 : msg.type === 'OPEN_WS' ? true : 0 });
-                    }, 10);
+                    }, delay);
                 }
             }
 
@@ -977,6 +1010,8 @@ export async function startOfflineHarness(options = {}) {
             workerMode: pageOpts.workerMode ?? 'ready',
             closeMode: pageOpts.closeMode ?? 'ok',
             gainMode: pageOpts.gainMode ?? 'verify',
+            openBtsDelayMs: pageOpts.openBtsDelayMs ?? 0,
+            gainDelayMs: pageOpts.gainDelayMs ?? 10,
             usbPresent: pageOpts.usbPresent ?? false,
         });
 

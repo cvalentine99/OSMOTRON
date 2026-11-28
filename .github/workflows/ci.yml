@@ -84,7 +84,7 @@ jobs:
         npm run test --prefix osmoweb-app/backend
         npm run test:guards --prefix osmoweb-app/frontend
 
-    - name: Run offline browser behavioral QA suite (Cases A-E, T01-T13)
+    - name: Run offline browser behavioral & adversarial QA suites (Cases A-E, T01-T13, AQ01-AQ04)
       run: npm run test:browser --prefix osmoweb-app/frontend
 
     - name: Run xMASS hardware safety super-verifier (--shadow)
