@@ -128,7 +128,10 @@ async function bootstrap() {
     }
 
     const port = Number(configService.get<number>('PORT') ?? 4000);
-    const host = (configService.get<string>('HOST') ?? process.env.HOST ?? '0.0.0.0').trim() || '0.0.0.0';
+    const host = (configService.get<string>('HOST') ?? process.env.HOST ?? '127.0.0.1').trim() || '127.0.0.1';
+    if (host === '0.0.0.0' || host === '::') {
+        logger.warn(`Server configured to bind all interfaces (${host}:${port}) — ensure host firewalling and non-guest operator credentials are enforced.`);
+    }
 
     await app.listen(port, host, () => {
         const displayHost = host === '0.0.0.0' ? 'localhost' : host;

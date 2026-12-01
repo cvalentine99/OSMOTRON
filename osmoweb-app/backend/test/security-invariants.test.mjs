@@ -138,10 +138,17 @@ describe('Static Air-Gap, Local Linking & RF Safety Invariants', () => {
         assert.equal(matches.length, 0, 'Found remote registry @websdr/@osmoweb packages in osmoweb-app/package-lock.json');
     });
 
-    it('keeps emergency calls disabled by default in .env.example and Docker osmo-bsc.cfg', () => {
+    it('keeps emergency calls disabled, RX-only fail-closed, and loopback HOST default in .env.example, main.ts, and Docker osmo-bsc.cfg', () => {
         const envExample = readFileSync(join(APP_ROOT, '.env.example'), 'utf8');
+        assert.match(envExample, /^HOST=127\.0\.0\.1$/m);
+        assert.match(envExample, /^OSMOTRON_SAFE_RX_ONLY=true$/m);
+        assert.match(envExample, /^OSMOTRON_MAX_TX_GAIN_DB=0$/m);
         assert.match(envExample, /^OSMO_ALLOW_EMERGENCY_CALLS=false$/m);
         assert.match(envExample, /^AI_API_KEY=$/m);
+
+        const mainSrc = readFileSync(join(APP_ROOT, 'backend', 'src', 'main.ts'), 'utf8');
+        assert.match(mainSrc, /\?\?\s*['"]127\.0\.0\.1['"]/);
+        assert.doesNotMatch(mainSrc, /\?\?\s*['"]0\.0\.0\.0['"]/);
 
         const bscCfg = join(WORKSPACE_ROOT, 'osmoweb-tools', 'osmo', 'config', 'osmo-bsc.cfg');
         if (existsSync(bscCfg)) {

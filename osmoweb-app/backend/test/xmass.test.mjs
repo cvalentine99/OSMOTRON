@@ -1,14 +1,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotImplementedException } from '@nestjs/common';
 import { XmassService } from '../dist/xmass/xmass.service.js';
 
 describe('XmassService Safety Interlock, PCIe Budget & Atomicity Guards', () => {
-    it('initializes with hardware PA P1.RF_EN locked OFF and Slot A master enabled', () => {
+    it('initializes with hardware PA P1.RF_EN locked OFF, paHardwareControlImplemented=false, and Slot A master enabled', () => {
         const svc = new XmassService();
         try {
             const state = svc.getState();
             assert.equal(state.p1.rfEn, false);
+            assert.equal(state.paHardwareControlImplemented, false);
             assert.equal(state.p1.rfLbSw, 0);
             assert.equal(state.calPath, 0);
             assert.equal(state.slots[0].slot, 'A');
@@ -19,10 +20,21 @@ describe('XmassService Safety Interlock, PCIe Budget & Atomicity Guards', () => 
         }
     });
 
-    it('blocks arming P1.RF_EN without rfContainmentConfirmed=true AND preserves atomicity on 400', async () => {
+    it('blocks arming P1.RF_EN fail-closed when SAFE_RX_ONLY is unset (403), without rfContainmentConfirmed (400), and when unimplemented (501) atomically', async () => {
+        const prevRxOnly = process.env.OSMOTRON_SAFE_RX_ONLY;
         const svc = new XmassService();
         try {
             const before = svc.getState();
+            // Fail-closed default when OSMOTRON_SAFE_RX_ONLY is unset
+            delete process.env.OSMOTRON_SAFE_RX_ONLY;
+            await assert.rejects(
+                () => svc.updateBoard({ bifurcation: '8x8', p1: { rfEn: true }, rfContainmentConfirmed: true }),
+                (err) => err instanceof ForbiddenException && /SAFE_RX_ONLY/i.test(err.message),
+            );
+            assert.equal(svc.getState().bifurcation, before.bifurcation);
+
+            // With SAFE_RX_ONLY=false, missing containment rejects with 400 atomically
+            process.env.OSMOTRON_SAFE_RX_ONLY = 'false';
             await assert.rejects(
                 () => svc.updateBoard({ bifurcation: '8x8', p1: { rfEn: true } }),
                 (err) => err instanceof BadRequestException && /rfContainmentConfirmed/i.test(err.message),
@@ -31,15 +43,27 @@ describe('XmassService Safety Interlock, PCIe Budget & Atomicity Guards', () => 
             assert.equal(after.p1.rfEn, false);
             assert.equal(after.bifurcation, before.bifurcation, 'rejected updateBoard must not partially mutate bifurcation');
             assert.equal(after.slots[1].role, before.slots[1].role, 'rejected updateBoard must not partially mutate slot roles');
+
+            // Even with containment confirmed, unimplemented hardware GPIO actuation fails closed with 501 atomically
+            await assert.rejects(
+                () => svc.updateBoard({ bifurcation: '8x8', p1: { rfEn: true }, rfContainmentConfirmed: true }),
+                (err) => err instanceof NotImplementedException && /not implemented/i.test(err.message),
+            );
+            assert.equal(svc.getState().p1.rfEn, false);
+            assert.equal(svc.getState().bifurcation, before.bifurcation);
         } finally {
             svc.onModuleDestroy();
+            if (prevRxOnly === undefined) delete process.env.OSMOTRON_SAFE_RX_ONLY;
+            else process.env.OSMOTRON_SAFE_RX_ONLY = prevRxOnly;
         }
     });
 
-    it('blocks arming PA during loopback/calibration/noise and auto-disarms PA when entering zero-RF calibration without faking data', async () => {
+    it('blocks arming PA during loopback/calibration/noise and keeps PA locked OFF when entering zero-RF calibration without faking data', async () => {
+        const prevRxOnly = process.env.OSMOTRON_SAFE_RX_ONLY;
+        process.env.OSMOTRON_SAFE_RX_ONLY = 'false';
         const svc = new XmassService();
         try {
-            // Attempting simultaneous loopback + PA arm must fail atomically
+            // Attempting simultaneous loopback + PA arm must fail atomically with 400
             await assert.rejects(
                 () => svc.updateBoard({ rfContainmentConfirmed: true, p1: { rfLbSw: 1, rfEn: true } }),
                 (err) => err instanceof BadRequestException && /loopback/i.test(err.message),
@@ -47,11 +71,7 @@ describe('XmassService Safety Interlock, PCIe Budget & Atomicity Guards', () => 
             assert.equal(svc.getState().p1.rfLbSw, 0);
             assert.equal(svc.getState().p1.rfEn, false);
 
-            // Arm PA explicitly in normal mode with containment confirmed
-            const armed = await svc.updateBoard({ rfContainmentConfirmed: true, p1: { rfEn: true } });
-            assert.equal(armed.p1.rfEn, true);
-
-            // Running zero-RF LO calibration without PCIe /dev/usdr* hardware MUST disarm PA, stage calPath=3,
+            // Running zero-RF LO calibration without PCIe /dev/usdr* hardware MUST keep PA locked OFF, stage calPath=3,
             // refuse with 400 BadRequestException, and NEVER fabricate fake lastCalAudit numbers
             if (svc.getState().hardwareDetectedCount === 0) {
                 await assert.rejects(
@@ -64,7 +84,7 @@ describe('XmassService Safety Interlock, PCIe Budget & Atomicity Guards', () => 
                 assert.equal(afterLo.lastCalAudit, null, 'Must never fabricate calibration results without hardware');
             }
 
-            // Arming PA while calPath=3 must be rejected
+            // Arming PA while calPath=3 must be rejected with 400
             await assert.rejects(
                 () => svc.updateBoard({ rfContainmentConfirmed: true, p1: { rfEn: true } }),
                 (err) => err instanceof BadRequestException,
@@ -92,6 +112,8 @@ describe('XmassService Safety Interlock, PCIe Budget & Atomicity Guards', () => 
             }
         } finally {
             svc.onModuleDestroy();
+            if (prevRxOnly === undefined) delete process.env.OSMOTRON_SAFE_RX_ONLY;
+            else process.env.OSMOTRON_SAFE_RX_ONLY = prevRxOnly;
         }
     });
 
@@ -173,11 +195,6 @@ describe('XmassService Safety Interlock, PCIe Budget & Atomicity Guards', () => 
             assert.equal(profiles.length, 4);
 
             for (const prof of profiles) {
-                // First arm PA in normal mode to prove every profile unconditionally disarms PAs!
-                await svc.updateBoard({ calPath: 0, p1: { rfLbSw: 0, rfNoiseEn: false } });
-                const armed = await svc.updateBoard({ rfContainmentConfirmed: true, p1: { rfEn: true } });
-                assert.equal(armed.p1.rfEn, true);
-
                 const next = await svc.applyProfile(prof.id);
                 assert.equal(next.p1.rfEn, false, `Profile ${prof.id} must force P1.RF_EN=false`);
                 assert.equal(next.activeProfileId, prof.id);

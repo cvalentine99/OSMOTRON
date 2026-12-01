@@ -130,6 +130,8 @@ export interface XmassBoardState {
         usdrRegisters: boolean;
         soapySdrUtil: boolean;
     };
+    paHardwareControlImplemented: boolean;
+    paHardwareControlNote: string;
     activeProfileId: XmassProfileId | 'custom';
     profiles: XmassProfileSpec[];
     bifurcation: XmassBifurcationMode;

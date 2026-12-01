@@ -24,6 +24,8 @@ export type EmergencyStopHandler = (reason: string) => Promise<void> | void;
 export class HardwareSafetyService implements OnModuleDestroy {
     private readonly logger = new Logger(HardwareSafetyService.name);
     private readonly estopHandlers = new Map<string, EmergencyStopHandler>();
+    private readonly pendingTeardownHandlers = new Map<string, string>();
+    private teardownSeq = 0;
     private readonly busTemps = new Map<string, BusThermalRecord>();
     private readonly auditEvents: SafetyAuditEvent[] = [];
     private auditSeq = 0;
@@ -76,7 +78,9 @@ export class HardwareSafetyService implements OnModuleDestroy {
     }
 
     get safeRxOnly(): boolean {
-        return process.env.OSMOTRON_SAFE_RX_ONLY === 'true';
+        const raw = process.env.OSMOTRON_SAFE_RX_ONLY?.trim().toLowerCase();
+        // Fail-closed: RX-only lock is active by default unless explicitly opted out via OSMOTRON_SAFE_RX_ONLY=false
+        return raw !== 'false' && raw !== '0';
     }
 
     get maxTxGainDb(): number {
@@ -87,7 +91,8 @@ export class HardwareSafetyService implements OnModuleDestroy {
                 return Math.max(-35, Math.min(21, parsed));
             }
         }
-        return 21;
+        // Fail-closed: 0 dB bring-up ceiling by default when unset
+        return 0;
     }
 
     get thermalWarnC(): number {
@@ -105,7 +110,11 @@ export class HardwareSafetyService implements OnModuleDestroy {
     }
 
     isEstopInProgress(): boolean {
-        return this.activeEstopCount > 0;
+        return this.activeEstopCount > 0 || this.pendingTeardownHandlers.size > 0;
+    }
+
+    getPendingTeardownHandlers(): string[] {
+        return Array.from(new Set(this.pendingTeardownHandlers.values()));
     }
 
     isLatched(): boolean {
@@ -220,9 +229,11 @@ export class HardwareSafetyService implements OnModuleDestroy {
     }
 
     clearSafetyLatch(): HardwareSafetyStatus {
-        if (this.activeEstopCount > 0) {
+        if (this.isEstopInProgress()) {
+            const pending = this.getPendingTeardownHandlers();
+            const detail = pending.length > 0 ? ` (pending handlers: ${pending.join(', ')})` : '';
             throw new ConflictException(
-                'Cannot clear safety latch while emergency-stop hardware teardown is still in progress',
+                `Cannot clear safety latch while emergency-stop hardware teardown is still in progress${detail}`,
             );
         }
         const hotBuses = Array.from(this.busTemps.values()).filter((b) => b.tempC >= this.thermalWarnC);
@@ -244,13 +255,17 @@ export class HardwareSafetyService implements OnModuleDestroy {
         const tasks: Array<Promise<void>> = [];
         const timeoutMs = this.estopHandlerTimeoutMs;
         for (const [name, fn] of this.estopHandlers.entries()) {
+            const invocationKey = `${name}#${++this.teardownSeq}`;
+            this.pendingTeardownHandlers.set(invocationKey, name);
             tasks.push(
                 new Promise<void>((resolveTask) => {
-                    let settled = false;
+                    let responseSettled = false;
+                    let timedOut = false;
                     const timer = setTimeout(() => {
-                        if (settled) return;
-                        settled = true;
-                        const errText = `timed out after ${timeoutMs}ms`;
+                        if (responseSettled) return;
+                        responseSettled = true;
+                        timedOut = true;
+                        const errText = `timed out after ${timeoutMs}ms (teardown lock retained until handler settles)`;
                         this.lastHandlerErrors.push({ handler: name, error: errText });
                         this.logger.error(`Emergency stop handler "${name}" ${errText}`);
                         this.recordEvent('critical', 'estop', `E-STOP handler "${name}" ${errText}`);
@@ -267,10 +282,17 @@ export class HardwareSafetyService implements OnModuleDestroy {
                             this.recordEvent('critical', 'estop', `E-STOP handler "${name}" failed: ${errText}`);
                         })
                         .finally(() => {
-                            if (settled) return;
-                            settled = true;
                             clearTimeout(timer);
-                            resolveTask();
+                            this.pendingTeardownHandlers.delete(invocationKey);
+                            if (timedOut) {
+                                this.stateVersion += 1;
+                                this.logger.warn(`Delayed E-STOP handler "${name}" finally settled; teardown lock released`);
+                                this.recordEvent('warn', 'estop', `Delayed E-STOP handler "${name}" settled`);
+                            }
+                            if (!responseSettled) {
+                                responseSettled = true;
+                                resolveTask();
+                            }
                         });
                 }),
             );
@@ -353,10 +375,12 @@ export class HardwareSafetyService implements OnModuleDestroy {
     }
 
     getStatus(): HardwareSafetyStatus {
+        const estopInProgress = this.isEstopInProgress();
         return {
             stateVersion: this.stateVersion,
             safetyEpoch: this.safetyEpoch,
-            estopInProgress: this.activeEstopCount > 0,
+            estopInProgress,
+            pendingTeardownHandlers: this.getPendingTeardownHandlers(),
             lastEstopAt: this.lastEstopAt,
             lastHandlerErrors: this.lastHandlerErrors.map((e) => ({ ...e })),
             safeRxOnly: this.safeRxOnly,
@@ -366,7 +390,7 @@ export class HardwareSafetyService implements OnModuleDestroy {
             estopLatched: this.estopLatched,
             thermalTripped: this.thermalTripped,
             tripReason: this.tripReason,
-            txAllowed: !this.safeRxOnly && !this.estopLatched && !this.thermalTripped,
+            txAllowed: !this.safeRxOnly && !this.estopLatched && !this.thermalTripped && !estopInProgress,
             busTemps: Array.from(this.busTemps.values()).map((b) => ({ ...b })),
             activeBusClaims: sharedWaveletBusRegistry.listClaims(),
             firewallAllowedCount: this.firewallAllowedCount,
@@ -380,6 +404,8 @@ export class HardwareSafetyService implements OnModuleDestroy {
         this.stateVersion = 1;
         this.safetyEpoch = 0;
         this.activeEstopCount = 0;
+        this.pendingTeardownHandlers.clear();
+        this.teardownSeq = 0;
         this.lastEstopAt = null;
         this.lastHandlerErrors = [];
         this.estopHandlerTimeoutMs = DEFAULT_ESTOP_HANDLER_TIMEOUT_MS;

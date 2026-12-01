@@ -155,14 +155,20 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
     private metricsPollTimer: ReturnType<typeof setInterval> | undefined;
     private readonly listeners = new Set<(msg: LteStreamMessage) => void>();
     private readonly unregisterEstop: () => void;
+    private emergencyKillDelayMs = 1500;
 
     constructor() {
         this.runtimeDir = process.env.LTE_RUNTIME_DIR || join(tmpdir(), 'osmoweb-lte-enb');
         this.probeBinariesSync();
         this.unregisterEstop = sharedHardwareSafetyService.registerEmergencyStopHandler('LteService', async (reason) => {
-            this.pushLog('system', 'error', `Emergency stop triggered: ${reason}`);
-            await this.stopUnlocked();
+            await this.emergencyStopUnlocked(reason);
         });
+    }
+
+    setEmergencyKillDelayForTest(delayMs: number): void {
+        if (Number.isFinite(delayMs) && delayMs >= 20) {
+            this.emergencyKillDelayMs = Math.round(delayMs);
+        }
     }
 
     async onModuleInit(): Promise<void> {
@@ -368,10 +374,11 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
     }
 
     private getRuntimePaths() {
+        const confDir = process.env.SRS_CONFIG_DIR || '/etc/srsran';
         return {
-            baseConf: '/etc/srsran/enb.conf',
-            sibConf: '/etc/srsran/sib.conf',
-            rbConf: '/etc/srsran/rb.conf',
+            baseConf: join(confDir, 'enb.conf'),
+            sibConf: join(confDir, 'sib.conf'),
+            rbConf: join(confDir, 'rb.conf'),
             rrConf: join(this.runtimeDir, 'rr.conf'),
             logFile: join(this.runtimeDir, 'enb.log'),
             metricsCsv: join(this.runtimeDir, 'metrics.csv'),
@@ -615,22 +622,23 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
             throw new BadRequestException('Hardware E-STOP or thermal latch active: clear latch before starting srsENB.');
         }
 
+        // HARD RF CONTAINMENT INTERLOCK FOR PHYSICAL WAVELET HARDWARE (checked fail-fast before binary/config probes)
+        if (this.config.backend === 'soapy-usdr' && !input?.rfContainmentConfirmed) {
+            throw new BadRequestException(
+                'RF safety interlock blocked: rfContainmentConfirmed=true is required before radiating LTE on physical Wavelet uSDR/xMASS hardware.',
+            );
+        }
+
         this.probeBinariesSync();
         if (!this.srsenbBin) {
             throw new BadRequestException('srsenb binary not found (/usr/local/bin/srsenb)');
         }
         const paths = this.getRuntimePaths();
         if (!existsSync(paths.baseConf) || !existsSync(paths.sibConf) || !existsSync(paths.rbConf)) {
-            throw new BadRequestException('Missing srsRAN base configs under /etc/srsran/{enb,sib,rb}.conf');
+            throw new BadRequestException(`Missing srsRAN base configs under ${process.env.SRS_CONFIG_DIR || '/etc/srsran'}/{enb,sib,rb}.conf`);
         }
 
-        // HARD RF CONTAINMENT INTERLOCK FOR PHYSICAL WAVELET HARDWARE
         if (this.config.backend === 'soapy-usdr') {
-            if (!input?.rfContainmentConfirmed) {
-                throw new BadRequestException(
-                    'RF safety interlock blocked: rfContainmentConfirmed=true is required before radiating LTE on physical Wavelet uSDR/xMASS hardware.',
-                );
-            }
             if (!this.config.waveletBus) {
                 await this.discoverHardwareUnlocked();
             }
@@ -802,6 +810,87 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
 
     async stop(): Promise<LteStateResponse> {
         return this.serializer.runExclusive(() => this.stopUnlocked());
+    }
+
+    /**
+     * Fast out-of-band emergency stop ladder for Hardware E-STOP / Thermal Cutoff:
+     * sends SIGTERM immediately and escalates to SIGKILL within `emergencyKillDelayMs`
+     * (default 1500 ms, strictly inside HardwareSafetyService's 4000 ms deadline),
+     * resolving only after confirmed process exit.
+     */
+    private async emergencyStopUnlocked(reason: string): Promise<void> {
+        this.pushLog('system', 'error', `Emergency stop triggered: ${reason}`);
+        const proc = this.child;
+        if (!proc) {
+            sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
+            this.status = 'stopped';
+            this.sessionId = null;
+            this.s1Status = 'disconnected';
+            this.stopMetricsPolling();
+            this.stateVersions.bump();
+            this.broadcast({ type: 'LTE_STATE', state: this.getState() });
+            return;
+        }
+
+        this.status = 'stopping';
+        this.stateVersions.bump();
+        this.pushLog('system', 'error', `E-STOP: sending immediate SIGTERM to srsENB (SIGKILL fallback in ${this.emergencyKillDelayMs}ms)...`);
+        this.broadcast({ type: 'LTE_STATE', state: this.getState() });
+
+        await new Promise<void>((resolve) => {
+            let settled = false;
+            let postKillTimer: ReturnType<typeof setTimeout> | undefined;
+            const done = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(killTimer);
+                if (postKillTimer) clearTimeout(postKillTimer);
+                resolve();
+            };
+
+            if (proc.exitCode !== null || proc.signalCode !== null) {
+                done();
+                return;
+            }
+
+            proc.once('exit', done);
+            try {
+                proc.kill('SIGTERM');
+            } catch {
+                done();
+                return;
+            }
+
+            const killTimer = setTimeout(() => {
+                if (settled) return;
+                this.pushLog('system', 'error', 'E-STOP: srsENB ignored SIGTERM — sending SIGKILL');
+                try {
+                    proc.kill('SIGKILL');
+                } catch {
+                    done();
+                    return;
+                }
+                postKillTimer = setTimeout(() => {
+                    if (!settled) {
+                        done();
+                    }
+                }, 500);
+                if (typeof postKillTimer.unref === 'function') postKillTimer.unref();
+            }, this.emergencyKillDelayMs);
+            if (typeof killTimer.unref === 'function') killTimer.unref();
+        });
+
+        if (this.child === proc) {
+            this.child = undefined;
+        }
+        sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
+        this.stopMetricsPolling();
+        this.status = 'stopped';
+        this.sessionId = null;
+        this.s1Status = 'disconnected';
+        this.readLiveMetricsFiles();
+        this.stateVersions.bump();
+        this.broadcast({ type: 'LTE_STATE', state: this.getState() });
     }
 
     private async stopUnlocked(): Promise<LteStateResponse> {

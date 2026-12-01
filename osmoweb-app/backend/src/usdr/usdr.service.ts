@@ -112,7 +112,7 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
             '/usr/local/bin/python3',
         ]);
         this.unregisterEstop = sharedHardwareSafetyService.registerEmergencyStopHandler('UsdrService', async () => {
-            await this.stopRxUnlocked();
+            await this.emergencyStopRxUnlocked();
         });
     }
 
@@ -626,6 +626,66 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
 
     async stopRx(): Promise<UsdrStateResponse> {
         return this.serializer.runExclusive(() => this.stopRxUnlocked());
+    }
+
+    private async emergencyStopRxUnlocked(): Promise<void> {
+        const proc = this.child;
+        if (!proc) {
+            sharedWaveletBusRegistry.releaseAllForOwner('Passive RX Analyzer (uSDR)');
+            this.status = 'stopped';
+            this.sessionId = null;
+            this.stateVersions.bump();
+            this.broadcast({ type: 'USDR_STATE', state: this.getState() });
+            return;
+        }
+        this.status = 'stopping';
+        this.stateVersions.bump();
+        this.broadcast({ type: 'USDR_STATE', state: this.getState() });
+
+        await new Promise<void>((resolveStop) => {
+            let settled = false;
+            let postKillTimer: ReturnType<typeof setTimeout> | undefined;
+            const done = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(killTimer);
+                if (postKillTimer) clearTimeout(postKillTimer);
+                resolveStop();
+            };
+
+            if (proc.exitCode !== null || proc.signalCode !== null) {
+                done();
+                return;
+            }
+            proc.once('exit', done);
+            try {
+                proc.kill('SIGTERM');
+            } catch {
+                done();
+                return;
+            }
+            const killTimer = setTimeout(() => {
+                if (settled) return;
+                try {
+                    proc.kill('SIGKILL');
+                } catch {
+                    done();
+                    return;
+                }
+                postKillTimer = setTimeout(done, 400);
+                if (typeof postKillTimer.unref === 'function') postKillTimer.unref();
+            }, 1000);
+            if (typeof killTimer.unref === 'function') killTimer.unref();
+        });
+
+        if (this.child === proc) {
+            this.child = undefined;
+        }
+        sharedWaveletBusRegistry.releaseAllForOwner('Passive RX Analyzer (uSDR)');
+        this.status = 'stopped';
+        this.sessionId = null;
+        this.stateVersions.bump();
+        this.broadcast({ type: 'USDR_STATE', state: this.getState() });
     }
 
     private async stopRxUnlocked(): Promise<UsdrStateResponse> {

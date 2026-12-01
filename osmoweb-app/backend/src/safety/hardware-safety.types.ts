@@ -26,6 +26,7 @@ export interface HardwareSafetyStatus {
     stateVersion: number;
     safetyEpoch: number;
     estopInProgress: boolean;
+    pendingTeardownHandlers: string[];
     lastEstopAt: string | null;
     lastHandlerErrors: SafetyHandlerErrorRecord[];
     safeRxOnly: boolean;

@@ -1,5 +1,7 @@
-import { Body, Controller, Get, Param, Post, Put, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Put, Req, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '@websdr/nestjs-microservice';
+import { assertOperatorRole } from '../common/operator-role.guard';
+import type { AuthenticatedUserLike } from '../common/operator-role.guard';
 import { XmassService } from './xmass.service';
 import type {
     UpdateXmassBoardInput,
@@ -39,7 +41,13 @@ export class XmassController {
     }
 
     @Put('board')
-    async updateBoard(@Body() body: UpdateXmassBoardInput): Promise<XmassBoardState> {
+    async updateBoard(
+        @Req() req: { user?: AuthenticatedUserLike },
+        @Body() body: UpdateXmassBoardInput,
+    ): Promise<XmassBoardState> {
+        if (body?.p1?.rfEn === true) {
+            assertOperatorRole(req?.user, 'arm xMASS Power Amplifiers (P1.RF_EN)');
+        }
         return this.xmassService.updateBoard(body ?? {});
     }
 

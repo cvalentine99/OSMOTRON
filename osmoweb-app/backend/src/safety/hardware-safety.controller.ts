@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Post, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '@websdr/nestjs-microservice';
+import { OperatorRoleGuard } from '../common/operator-role.guard';
 import { HardwareSafetyService } from './hardware-safety.service';
 import type { HardwareSafetyStatus } from './hardware-safety.types';
 
@@ -23,6 +24,7 @@ export class HardwareSafetyController {
     }
 
     @Post('clear')
+    @UseGuards(JwtAuthGuard, OperatorRoleGuard)
     clearLatch(): HardwareSafetyStatus {
         return this.safetyService.clearSafetyLatch();
     }

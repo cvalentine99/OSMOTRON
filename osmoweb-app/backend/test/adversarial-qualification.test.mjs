@@ -1,15 +1,22 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { AsyncResourceSerializer, StateVersionTracker } = require('../dist/common/command-coordinator.js');
 const { canonicalWaveletDeviceId, sanitizeAcquisitionTimestampMs } = require('../dist/common/hardware-identity.js');
+const { OperatorRoleGuard, hasOperatorRole } = require('../dist/common/operator-role.guard.js');
 const { sharedHardwareSafetyService } = require('../dist/safety/hardware-safety.service.js');
+const { HardwareSafetyController } = require('../dist/safety/hardware-safety.controller.js');
 const { sharedWaveletBusRegistry } = require('../dist/common/wavelet-bus-registry.js');
 const { UsdrService } = require('../dist/usdr/usdr.service.js');
 const { LteService } = require('../dist/lte/lte.service.js');
+const { LteController } = require('../dist/lte/lte.controller.js');
 const { XmassService } = require('../dist/xmass/xmass.service.js');
+const { XmassController } = require('../dist/xmass/xmass.controller.js');
 const { AiCopilotService } = require('../dist/ai/ai-copilot.service.js');
 const { redactSensitiveString, redactSensitiveTelemetry, sanitizeForPrompt } = require('../dist/ai/sanitize.js');
 
@@ -126,17 +133,18 @@ describe('Phase II Closure — Backend Adversarial Release Qualification', () =>
     });
 
     describe('Workstream 2: Emergency-Stop Race Conditions & Delayed Command Completion', () => {
-        it('increments safetyEpoch, hard-blocks clearSafetyLatch during active teardown, and bounds hung handlers', async () => {
+        it('increments safetyEpoch, bounds response latency, AND retains clearSafetyLatch lock until timed-out handlers actually settle', async () => {
             sharedHardwareSafetyService.resetForTest();
-            sharedHardwareSafetyService.setHandlerTimeoutForTest(120);
+            sharedHardwareSafetyService.setHandlerTimeoutForTest(100);
 
             let releaseSlow;
+            let releaseDelayed;
             let fastRan = false;
             const unregSlow = sharedHardwareSafetyService.registerEmergencyStopHandler('slow-teardown', () =>
                 new Promise((resolve) => { releaseSlow = resolve; }),
             );
-            const unregHung = sharedHardwareSafetyService.registerEmergencyStopHandler('hung-handler', () =>
-                new Promise(() => { /* never settles */ }),
+            const unregDelayed = sharedHardwareSafetyService.registerEmergencyStopHandler('delayed-handler', () =>
+                new Promise((resolve) => { releaseDelayed = resolve; }),
             );
             const unregReject = sharedHardwareSafetyService.registerEmergencyStopHandler('rejecting-handler', () =>
                 Promise.reject(new Error('usb pipe broken')),
@@ -157,37 +165,145 @@ describe('Phase II Closure — Backend Adversarial Release Qualification', () =>
                     (err) => err?.getStatus?.() === 409 && /in progress/i.test(err.message),
                 );
 
+                // Release slow-teardown before timeout; delayed-handler intentionally exceeds 100ms timeout
                 releaseSlow?.();
                 const after = await estopPromise;
 
-                assert.equal(fastRan, true, 'Fast E-STOP handler must still execute alongside hung/rejecting handlers');
+                assert.equal(fastRan, true, 'Fast E-STOP handler must still execute alongside delayed/rejecting handlers');
                 assert.equal(after.estopLatched, true);
-                assert.equal(after.estopInProgress, false);
+                // CRITICAL (Codex P1 #1): response returned promptly at 100ms, yet teardown lock MUST stay active until delayed-handler settles!
+                assert.equal(after.estopInProgress, true, 'Teardown lock must remain active while delayed handler is still unsettled');
+                assert.deepEqual(after.pendingTeardownHandlers, ['delayed-handler']);
+                assert.equal(after.txAllowed, false);
                 assert.equal(after.safetyEpoch, s0.safetyEpoch + 1);
                 assert.ok(after.stateVersion > s0.stateVersion);
-                assert.ok(after.lastHandlerErrors.some((e) => e.handler === 'hung-handler' && /timed out/i.test(e.error)));
+                assert.ok(after.lastHandlerErrors.some((e) => e.handler === 'delayed-handler' && /timed out/i.test(e.error)));
                 assert.ok(after.lastHandlerErrors.some((e) => e.handler === 'rejecting-handler' && /usb pipe broken/i.test(e.error)));
 
-                // Once teardown settled and temps nominal, deliberate clear succeeds
+                // clearSafetyLatch MUST STILL throw 409 Conflict even after triggerEmergencyStop() returned!
+                assert.throws(
+                    () => sharedHardwareSafetyService.clearSafetyLatch(),
+                    (err) => err?.getStatus?.() === 409 && /delayed-handler/i.test(err.message),
+                );
+
+                // Now settle delayed-handler -> teardown lock releases and deliberate clear succeeds
+                releaseDelayed?.();
+                await sleep(20);
+                const settled = sharedHardwareSafetyService.getStatus();
+                assert.equal(settled.estopInProgress, false);
+                assert.deepEqual(settled.pendingTeardownHandlers, []);
+                assert.ok(settled.stateVersion > after.stateVersion);
+
                 const cleared = sharedHardwareSafetyService.clearSafetyLatch();
                 assert.equal(cleared.estopLatched, false);
-                assert.ok(cleared.stateVersion > after.stateVersion);
+                assert.ok(cleared.stateVersion > settled.stateVersion);
             } finally {
                 releaseSlow?.();
+                releaseDelayed?.();
                 unregSlow();
-                unregHung();
+                unregDelayed();
                 unregReject();
                 unregFast();
                 sharedHardwareSafetyService.resetForTest();
             }
         });
 
-        it('aborts mid-flight XmassService.updateBoard PA arming and forces P1.RF_EN=0 if E-STOP fires mid-register-write', async () => {
+        it('forcibly kills SIGINT/SIGTERM-ignoring srsENB inside the 4s E-STOP deadline and confirms process exit before returning', async () => {
+            sharedHardwareSafetyService.resetForTest();
+            sharedWaveletBusRegistry.clear();
+            const dir = mkdtempSync(join(tmpdir(), 'osmotron-lte-estop-'));
+            const prevEnv = {
+                LTE_RUNTIME_DIR: process.env.LTE_RUNTIME_DIR,
+                SRS_ENB_BIN: process.env.SRS_ENB_BIN,
+            };
+            const shimPath = join(dir, 'srsenb-stubborn');
+            const confDir = join(dir, 'etc');
+            mkdirSync(confDir, { recursive: true });
+            writeFileSync(
+                shimPath,
+                `#!/usr/bin/env node
+if (process.argv.includes('--version')) {
+  console.log('Version 23.04.0\\nActive RF plugins: libsrsran_rf_zmq.so');
+  process.exit(0);
+}
+// Deliberately ignore SIGINT and SIGTERM to force E-STOP SIGKILL escalation
+process.on('SIGINT', () => {});
+process.on('SIGTERM', () => {});
+console.log('==== eNodeB started ===');
+setInterval(() => {}, 1000);
+`,
+            );
+            chmodSync(shimPath, 0o755);
+
+            process.env.LTE_RUNTIME_DIR = dir;
+            process.env.SRS_ENB_BIN = shimPath;
+            const lte = new LteService();
+            // Point base configs at temp files so test runs cleanly even without /etc/srsran on CI runners
+            writeFileSync(join(confDir, 'enb.conf'), '');
+            writeFileSync(join(confDir, 'sib.conf'), '');
+            writeFileSync(join(confDir, 'rb.conf'), '');
+            const origGetPaths = lte.getRuntimePaths.bind(lte);
+            lte.getRuntimePaths = () => ({
+                ...origGetPaths(),
+                baseConf: join(confDir, 'enb.conf'),
+                sibConf: join(confDir, 'sib.conf'),
+                rbConf: join(confDir, 'rb.conf'),
+            });
+            lte.setEmergencyKillDelayForTest(250);
+
+            try {
+                lte.updateConfig({ backend: 'zmq-loopback' });
+                const started = await lte.start({});
+                const pid = started.pid;
+                assert.ok(pid && pid > 0, 'Expected running stubborn srsENB shim PID');
+                await sleep(120);
+
+                const t0 = Date.now();
+                const status = await sharedHardwareSafetyService.triggerEmergencyStop('Stubborn srsENB E-STOP test');
+                const elapsedMs = Date.now() - t0;
+
+                assert.ok(elapsedMs < 2000, `Expected E-STOP to kill stubborn srsENB well inside 4s deadline, took ${elapsedMs}ms`);
+                assert.equal(status.estopLatched, true);
+                assert.equal(status.estopInProgress, false, 'E-STOP teardown must be fully settled once SIGKILL completes');
+                assert.deepEqual(status.pendingTeardownHandlers, []);
+                assert.equal(lte.getState().status, 'stopped');
+                assert.equal(lte.getState().pid, null);
+
+                // Verify OS process is genuinely dead (ESRCH)
+                let stillAlive = false;
+                try {
+                    process.kill(pid, 0);
+                    stillAlive = true;
+                } catch (err) {
+                    assert.equal(err.code, 'ESRCH');
+                }
+                assert.equal(stillAlive, false, `Stubborn srsENB PID ${pid} survived E-STOP!`);
+            } finally {
+                lte.onModuleDestroy();
+                for (const [k, v] of Object.entries(prevEnv)) {
+                    if (v === undefined) delete process.env[k];
+                    else process.env[k] = v;
+                }
+                sharedWaveletBusRegistry.clear();
+                sharedHardwareSafetyService.resetForTest();
+                rmSync(dir, { recursive: true, force: true });
+            }
+        });
+
+        it('aborts mid-flight XmassService.updateBoard register write on E-STOP and hard-blocks P1.RF_EN hardware arming fail-closed (501)', async () => {
             sharedHardwareSafetyService.resetForTest();
             const prevRxOnly = process.env.OSMOTRON_SAFE_RX_ONLY;
             process.env.OSMOTRON_SAFE_RX_ONLY = 'false';
             const xmass = new XmassService();
             try {
+                assert.equal(xmass.getState().paHardwareControlImplemented, false);
+                // Even with SAFE_RX_ONLY=false and containment confirmed, PA arming fails closed (501) until GPIO writes are wired
+                await assert.rejects(
+                    () => xmass.updateBoard({ rfContainmentConfirmed: true, p1: { rfEn: true } }),
+                    (err) => err?.getStatus?.() === 501 && /not implemented/i.test(err.message),
+                );
+                assert.equal(xmass.getState().p1.rfEn, false);
+
                 // Inject controlled async delay inside register write hook to simulate slow PCIe write
                 let resumeWrite;
                 let writeStarted;
@@ -197,25 +313,84 @@ describe('Phase II Closure — Backend Adversarial Release Qualification', () =>
                     await new Promise((r) => { resumeWrite = r; });
                 };
 
-                const armPromise = xmass.updateBoard({
-                    rfContainmentConfirmed: true,
-                    p1: { rfEn: true },
+                const boardPromise = xmass.updateBoard({
+                    calPath: 2,
                 });
 
                 await startedPromise;
                 // Fire Hardware E-STOP while updateBoard is awaiting hardware registers!
-                await sharedHardwareSafetyService.triggerEmergencyStop('Mid-arm E-STOP race');
+                await sharedHardwareSafetyService.triggerEmergencyStop('Mid-write E-STOP race');
                 resumeWrite?.();
 
                 await assert.rejects(
-                    () => armPromise,
+                    () => boardPromise,
                     (err) => err?.getStatus?.() === 409 && /E-STOP/i.test(err.message),
                 );
-                assert.equal(xmass.getState().p1.rfEn, false, 'PA remained armed after mid-flight E-STOP!');
+                assert.equal(xmass.getState().p1.rfEn, false, 'PA must stay disarmed after mid-flight E-STOP');
+                assert.equal(xmass.getState().p1.rfNoiseEn, false, 'Noise generator must be forced OFF after mid-flight E-STOP');
             } finally {
                 xmass.onModuleDestroy();
                 if (prevRxOnly === undefined) delete process.env.OSMOTRON_SAFE_RX_ONLY;
                 else process.env.OSMOTRON_SAFE_RX_ONLY = prevRxOnly;
+                sharedHardwareSafetyService.resetForTest();
+            }
+        });
+
+        it('fails closed when OSMOTRON_SAFE_RX_ONLY and OSMOTRON_MAX_TX_GAIN_DB are unset, and blocks guest role from latch clear & RF TX', async () => {
+            sharedHardwareSafetyService.resetForTest();
+            const prevRxOnly = process.env.OSMOTRON_SAFE_RX_ONLY;
+            const prevMaxTx = process.env.OSMOTRON_MAX_TX_GAIN_DB;
+            delete process.env.OSMOTRON_SAFE_RX_ONLY;
+            delete process.env.OSMOTRON_MAX_TX_GAIN_DB;
+            const xmass = new XmassService();
+            const lte = new LteService();
+            try {
+                // 1. Fail-closed defaults with no .env variables
+                const status = sharedHardwareSafetyService.getStatus();
+                assert.equal(status.safeRxOnly, true, 'safeRxOnly MUST default true (fail-closed) when unset');
+                assert.equal(status.maxTxGainDb, 0, 'maxTxGainDb MUST default 0 dB when unset');
+                assert.equal(status.txAllowed, false, 'txAllowed MUST default false when unset');
+
+                // 2. Role guard rejects anonymous guest tokens, empty roles, and missing user while allowing operator/admin/user
+                const guard = new OperatorRoleGuard();
+                const makeCtx = (user) => ({
+                    switchToHttp: () => ({ getRequest: () => ({ user }) }),
+                });
+                assert.equal(hasOperatorRole({ sub: 'g1', roles: ['guest'] }), false);
+                assert.equal(hasOperatorRole({ sub: 'a1', roles: ['admin'] }), true);
+                assert.equal(hasOperatorRole({ sub: 'o1', roles: ['operator'] }), true);
+                assert.equal(hasOperatorRole({ sub: 'u1', roles: ['user'] }), true);
+
+                assert.throws(() => guard.canActivate(makeCtx({ sub: 'g1', roles: ['guest'] })), (e) => e?.getStatus?.() === 403);
+                assert.throws(() => guard.canActivate(makeCtx({ sub: 'g2', roles: [] })), (e) => e?.getStatus?.() === 403);
+                assert.throws(() => guard.canActivate(makeCtx(undefined)), (e) => e?.getStatus?.() === 403);
+                assert.equal(guard.canActivate(makeCtx({ sub: 'a1', roles: ['admin'] })), true);
+
+                // 3. HardwareSafetyController protects clearLatch with OperatorRoleGuard while keeping triggerEstop open to any JWT session
+                const clearGuards = Reflect.getMetadata('__guards__', HardwareSafetyController.prototype.clearLatch) || [];
+                const estopGuards = Reflect.getMetadata('__guards__', HardwareSafetyController.prototype.triggerEstop) || [];
+                assert.ok(clearGuards.includes(OperatorRoleGuard), 'POST /api/v1/safety/clear MUST require OperatorRoleGuard');
+                assert.ok(!estopGuards.includes(OperatorRoleGuard), 'POST /api/v1/safety/estop MUST remain callable by any authenticated session');
+
+                // 4. XmassController & LteController reject guest tokens on TX-authorizing requests
+                const xmassCtrl = new XmassController(xmass);
+                await assert.rejects(
+                    () => xmassCtrl.updateBoard({ user: { sub: 'g1', roles: ['guest'] } }, { p1: { rfEn: true }, rfContainmentConfirmed: true }),
+                    (e) => e?.getStatus?.() === 403 && /guest/i.test(e.message),
+                );
+                const lteCtrl = new LteController(lte);
+                lte.updateConfig({ backend: 'soapy-usdr' });
+                await assert.rejects(
+                    () => lteCtrl.start({ user: { sub: 'g1', roles: ['guest'] } }, { rfContainmentConfirmed: true }),
+                    (e) => e?.getStatus?.() === 403 && /guest/i.test(e.message),
+                );
+            } finally {
+                xmass.onModuleDestroy();
+                lte.onModuleDestroy();
+                if (prevRxOnly === undefined) delete process.env.OSMOTRON_SAFE_RX_ONLY;
+                else process.env.OSMOTRON_SAFE_RX_ONLY = prevRxOnly;
+                if (prevMaxTx === undefined) delete process.env.OSMOTRON_MAX_TX_GAIN_DB;
+                else process.env.OSMOTRON_MAX_TX_GAIN_DB = prevMaxTx;
                 sharedHardwareSafetyService.resetForTest();
             }
         });

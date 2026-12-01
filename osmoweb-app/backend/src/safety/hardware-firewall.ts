@@ -219,7 +219,7 @@ export function validateSrsenbArgs(
     if (backend === 'soapy-usdr') {
         if (opts.safeRxOnly) {
             throw new ForbiddenException(
-                'Hardware Safety Lock (OSMOTRON_SAFE_RX_ONLY=true): 4G LTE physical RF (soapy-usdr) is hard-blocked. Use Zero-RF ZMQ Loopback or unset OSMOTRON_SAFE_RX_ONLY.',
+                'Hardware Safety Lock (OSMOTRON_SAFE_RX_ONLY=true): 4G LTE physical RF (soapy-usdr) is hard-blocked. Use Zero-RF ZMQ Loopback or explicitly set OSMOTRON_SAFE_RX_ONLY=false.',
             );
         }
         if (opts.estopLatched) {

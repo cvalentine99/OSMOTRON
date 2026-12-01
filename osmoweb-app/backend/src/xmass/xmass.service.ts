@@ -1,4 +1,12 @@
-import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import {
+    BadGatewayException,
+    BadRequestException,
+    ConflictException,
+    Injectable,
+    Logger,
+    NotImplementedException,
+    OnModuleDestroy,
+} from '@nestjs/common';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { execFile, spawn } from 'child_process';
@@ -356,12 +364,12 @@ export class XmassService implements OnModuleDestroy {
     constructor() {
         this.probeHardwareSync();
         this.recordCommandHistory('Boot baseline (P1.RF_EN=0)', this.buildRegisterPreviewCommands());
-        this.unregisterEstop = sharedHardwareSafetyService.registerEmergencyStopHandler('XmassService', () => {
+        this.unregisterEstop = sharedHardwareSafetyService.registerEmergencyStopHandler('XmassService', async () => {
             this.p1.rfEn = false;
             this.p1.rfNoiseEn = false;
-            this.stopSpectrumStream();
+            await this.emergencyStopSpectrumStream();
             this.stateVersions.bump();
-            this.recordCommandHistory('EMERGENCY STOP: P1.RF_EN=0 forced OFF', this.buildRegisterPreviewCommands());
+            this.recordCommandHistory('EMERGENCY STOP: spectrum halted & P1.RF_EN=0 locked OFF', this.buildRegisterPreviewCommands());
         });
     }
 
@@ -564,6 +572,8 @@ export class XmassService implements OnModuleDestroy {
                 usdrRegisters: Boolean(this.usdrRegistersBin),
                 soapySdrUtil: Boolean(this.soapySdrUtilBin),
             },
+            paHardwareControlImplemented: false,
+            paHardwareControlNote: 'P1.RF_EN GPIO write (/debug/hw/xmass_ctrl/0/reg) is not wired; PA arming is fail-closed.',
             activeProfileId: this.activeProfileId,
             profiles: XMASS_PROFILES.map((p) => ({ ...p })),
             bifurcation: this.bifurcation,
@@ -905,6 +915,14 @@ export class XmassService implements OnModuleDestroy {
             nextCalPath,
             Boolean(input.rfContainmentConfirmed || (input.p1?.rfEn !== true && this.p1.rfEn)),
         );
+
+        // Fail-closed: P1.RF_EN hardware GPIO actuation (/debug/hw/xmass_ctrl/0/reg) is not wired yet.
+        // Never report PA armed in memory when the bit cannot be written and verified on hardware.
+        if (nextP1.rfEn) {
+            throw new NotImplementedException(
+                'xMASS P1.RF_EN hardware GPIO actuation (/debug/hw/xmass_ctrl/0/reg) is not implemented — PA arming is fail-closed until verified hardware register writes and readback are wired.',
+            );
+        }
 
         // Commit validated state atomically
         this.bifurcation = nextBifurcation;
@@ -1299,6 +1317,52 @@ export class XmassService implements OnModuleDestroy {
         this.spectrumState.sessionId = null;
         this.stateVersions.bump();
         return this.getState();
+    }
+
+    private async emergencyStopSpectrumStream(): Promise<void> {
+        const proc = this.hardwareProc;
+        if (proc) {
+            await new Promise<void>((resolveStop) => {
+                let settled = false;
+                let postKillTimer: ReturnType<typeof setTimeout> | undefined;
+                const done = () => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(killTimer);
+                    if (postKillTimer) clearTimeout(postKillTimer);
+                    resolveStop();
+                };
+                if (proc.exitCode !== null || proc.signalCode !== null) {
+                    done();
+                    return;
+                }
+                proc.once('exit', done);
+                try {
+                    proc.kill('SIGTERM');
+                } catch {
+                    done();
+                    return;
+                }
+                const killTimer = setTimeout(() => {
+                    if (settled) return;
+                    try {
+                        proc.kill('SIGKILL');
+                    } catch {
+                        done();
+                        return;
+                    }
+                    postKillTimer = setTimeout(done, 400);
+                    if (typeof postKillTimer.unref === 'function') postKillTimer.unref();
+                }, 1000);
+                if (typeof killTimer.unref === 'function') killTimer.unref();
+            });
+            if (this.hardwareProc === proc) {
+                this.hardwareProc = undefined;
+            }
+        }
+        sharedWaveletBusRegistry.releaseAllForOwner('xMASS PCIe Spectrum');
+        this.spectrumState.active = false;
+        this.spectrumState.sessionId = null;
     }
 
     private startHardwareStreamProcess(
