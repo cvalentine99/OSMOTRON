@@ -1250,6 +1250,13 @@ async function executeCopilotAction(req: CopilotActionExecutionRequest): Promise
                 timestampMs: now,
             };
         }
+        if (req.originSourceKey !== 'gsm-bts') {
+            return {
+                status: 'rejected',
+                message: `Blocked: Copilot RX gain auto-apply only targets the 2G GSM WebUSB BTS worker (origin was ${req.originSourceKey}); apply gain changes directly in the ${srcDesc?.label ?? req.originSourceKey} workspace.`,
+                timestampMs: now,
+            };
+        }
         if (!workerReady.value) {
             return {
                 status: 'rejected',
@@ -1262,6 +1269,13 @@ async function executeCopilotAction(req: CopilotActionExecutionRequest): Promise
 
     if (req.action.kind === 'set_tx_gain' && typeof req.action.params?.txGainDb === 'number') {
         const targetDb = clampGain(req.action.params.txGainDb, TX_GAIN_MIN_DB, TX_GAIN_MAX_DB);
+        if (req.originSourceKey !== 'gsm-bts') {
+            return {
+                status: 'rejected',
+                message: `Blocked: Copilot TX gain auto-apply only targets the 2G GSM WebUSB BTS worker (origin was ${req.originSourceKey}); apply TX gain changes directly in the ${srcDesc?.label ?? req.originSourceKey} workspace.`,
+                timestampMs: now,
+            };
+        }
         if (safety.effectiveStatus.value?.safeRxOnly) {
             return {
                 status: 'rejected',

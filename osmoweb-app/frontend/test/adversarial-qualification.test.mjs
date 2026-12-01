@@ -33,7 +33,7 @@ async function waitForCondition(fn, message, timeoutMs = 4000) {
     assert.fail(message);
 }
 
-describe('Phase II Closure — Frontend Adversarial Release Qualification (AQ01–AQ04)', () => {
+describe('Phase II Closure — Frontend Adversarial Release Qualification (AQ01–AQ06)', () => {
     it('AQ01: Rejects stale lower stateVersion WS pushes and reconciles authoritative backend state on HTTP 409 conflict without auto-retry', async () => {
         const fixtures = makeDefaultFixtureState();
         fixtures.usdr.state.devices = [
@@ -331,6 +331,156 @@ describe('Phase II Closure — Frontend Adversarial Release Qualification (AQ01�
             assert.ok(!body2.includes('901700000000077'), 'URL-encoded IMSI leaked from custom prompt');
             assert.ok(!body2.includes('SECRETKEYDATA'), 'PEM private key leaked from custom prompt');
             assert.ok(body2.includes('100.100 MHz'), 'Benign frequency corrupted in custom prompt');
+        } finally {
+            await harness.close();
+        }
+    });
+
+    it('AQ05: Copilot gain recommendations from LTE or xMASS sessions are strictly rejected and never mutate the GSM WASM worker', async () => {
+        const fixtures = makeDefaultFixtureState();
+        fixtures.safety.status.safeRxOnly = false;
+        fixtures.safety.status.txAllowed = true;
+        fixtures.lte.state.status = 'running';
+        fixtures.lte.state.sessionId = 'lte-aq05-sess';
+        fixtures.ai.nextAnalyzeResult = {
+            severity: 'medium',
+            model: 'nemotron',
+            apiUrl: 'http://127.0.0.1:8000/v1',
+            latencyMs: 25,
+            usedImage: false,
+            triage: { summary: 'LTE gain check', rfSignalQuality: 'Nominal', transportHealth: 'OK' },
+            visualFindings: [],
+            correlations: [],
+            hypotheses: [],
+            recommendedActions: [
+                {
+                    id: 'lte-rx-gain-1',
+                    label: 'Set LTE RX Gain 38 dB',
+                    rationale: 'Test cross-source worker isolation',
+                    kind: 'set_rx_gain',
+                    params: { rxGainDb: 38 },
+                    requiresHumanApproval: true,
+                },
+                {
+                    id: 'lte-tx-gain-2',
+                    label: 'Set LTE TX Gain -5 dB',
+                    rationale: 'Test cross-source TX worker isolation',
+                    kind: 'set_tx_gain',
+                    params: { txGainDb: -5 },
+                    requiresHumanApproval: true,
+                },
+            ],
+        };
+
+        const harness = await startOfflineHarness({ fixtures });
+        try {
+            const { page } = await harness.openConsolePage({ workerMode: 'ready', gainMode: 'verify', usbPresent: true });
+            // Navigate to 4G LTE workspace so selectedSourceKey becomes 'lte-enb' while GSM worker is READY
+            await clickButton(page, '4G LTE', 'nav button, aside button');
+            await sleep(140);
+            await page.evaluate(() => window.__OSMOTRON_TEST_HOOKS__.clearPostedMessages());
+
+            // Open RF Copilot from LTE context and run analysis
+            await clickButton(page, 'RF Copilot', 'nav button, aside button');
+            await sleep(140);
+            await clickButton(page, 'Run VL Analysis', 'button');
+            await waitForCondition(
+                () => page.evaluate(() => /Set LTE RX Gain 38 dB/i.test(document.body.innerText || '')),
+                'Expected LTE recommended actions to render in Copilot',
+            );
+
+            // Approve both recommendations -> BOTH MUST be rejected and send ZERO SET_RX_GAIN / SET_TX_GAIN to GSM worker!
+            await page.click('[data-testid="approve-action-lte-rx-gain-1"]');
+            await sleep(120);
+            await page.click('[data-testid="approve-action-lte-tx-gain-2"]');
+            await sleep(120);
+
+            const body = await page.evaluate(() => document.body.innerText || '');
+            assert.match(body, /only targets the 2G GSM WebUSB BTS worker/i, 'Expected explicit GSM-target isolation rejection');
+            const gsmGainMsgs = await page.evaluate(() =>
+                window.__OSMOTRON_TEST_HOOKS__
+                    .getPostedMessages()
+                    .filter((m) => m.type === 'SET_RX_GAIN' || m.type === 'SET_TX_GAIN'),
+            );
+            assert.equal(gsmGainMsgs.length, 0, `LTE Copilot recommendation illegally mutated GSM worker: ${JSON.stringify(gsmGainMsgs)}`);
+        } finally {
+            await harness.close();
+        }
+    });
+
+    it('AQ06: UsdrRficDeck verifies every requested RFIC field against liveSensors and leaves non-readback fields unverified', async () => {
+        const fixtures = makeDefaultFixtureState();
+        fixtures.usdr.state.devices = [
+            { id: 'usdr-0', bus: 'usb@1/4', label: 'Wavelet uSDR · USB 3.0', serial: 'USDR-AQ6', transport: 'usb' },
+        ];
+        fixtures.usdr.state.config.bus = 'usb@1/4';
+        fixtures.usdr.state.status = 'streaming';
+        fixtures.usdr.state.stateVersion = 2;
+        fixtures.usdr.state.liveSensors = {
+            updatedAt: new Date().toISOString(),
+            boardTempC: 42.0,
+            clockLocked: true,
+            refLocked: true,
+            loLocked: true,
+            actualFreqHz: 100_100_000,
+            actualSampleRateHz: 2_000_000,
+            actualBandwidthHz: 2_000_000,
+            rxAntenna: 'AUTO',
+            clockSource: 'internal',
+            lnaDb: 6,
+            vga1Db: 20,
+            vga2Db: 15,
+            dcRemoval: true,
+            framesEmitted: 10,
+            streamErrors: 0,
+        };
+
+        const harness = await startOfflineHarness({ fixtures });
+        try {
+            const { page } = await harness.openConsolePage();
+            await clickButton(page, 'Passive RX|Inspect Passive RX', 'button');
+            await sleep(160);
+
+            // Expand RFIC inspector so LNA slider and wire format select are visible
+            await clickButton(page, 'Open RFIC Inspector', 'button');
+            await sleep(100);
+
+            // 1. Change LNA from 6 -> 3 dB while liveSensors STILL reports lnaDb=6 (even though freq & rate match!)
+            await page.evaluate(() => {
+                const slider = document.querySelector('input[aria-label="LNA Stage Gain dB"]');
+                if (!slider) throw new Error('Missing LNA slider');
+                slider.value = '3';
+                slider.dispatchEvent(new Event('change', { bubbles: true }));
+            });
+
+            // MUST report READBACK_MISMATCH, NEVER green VERIFIED!
+            await waitForCondition(
+                () => page.evaluate(() => /CMD:\s*READBACK_MISMATCH/i.test(document.body.innerText || '')),
+                'Expected CMD: READBACK_MISMATCH when liveSensors.lnaDb disagrees with requested lnaDb (even when freq/rate match)',
+            );
+
+            // 2. Push WS state update where liveSensors.lnaDb actually converges to 3 -> MUST transition to CMD: VERIFIED!
+            fixtures.usdr.state.stateVersion += 1;
+            fixtures.usdr.state.liveSensors = { ...fixtures.usdr.state.liveSensors, lnaDb: 3 };
+            harness.broadcastWs('/wsdr/usdr', { type: 'USDR_STATE', state: fixtures.usdr.state });
+            await waitForCondition(
+                () => page.evaluate(() => /CMD:\s*VERIFIED/i.test(document.body.innerText || '')),
+                'Expected CMD: VERIFIED once liveSensors.lnaDb matched requested 3 dB',
+            );
+
+            // 3. Change Wire Format (CS16 -> CS12), which has NO liveSensors readback -> MUST stay ACKNOWLEDGED (unverified), NOT VERIFIED!
+            await page.evaluate(() => {
+                const sel = document.querySelector('#usdr-wire-format');
+                if (!sel) throw new Error('Missing wire format select');
+                sel.value = 'CS12';
+                sel.dispatchEvent(new Event('change', { bubbles: true }));
+            });
+            await waitForCondition(
+                () => page.evaluate(() => /CMD:\s*ACKNOWLEDGED/i.test(document.body.innerText || '')),
+                'Expected non-readback linkFormat edit to stay CMD: ACKNOWLEDGED rather than falsely VERIFIED',
+            );
+            const textAfterFormat = await page.evaluate(() => document.body.innerText || '');
+            assert.doesNotMatch(textAfterFormat, /CMD:\s*VERIFIED/i, 'Non-readback linkFormat edit falsely claimed CMD: VERIFIED');
         } finally {
             await harness.close();
         }

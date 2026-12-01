@@ -123,6 +123,7 @@ const paArmDisabled = computed(() => {
     const s = state.value;
     if (!s || loading.value) return true;
     if (s.p1.rfEn) return false; // Disarming PA is always allowed
+    if (s.paHardwareControlImplemented === false) return true;
     return !paShieldConfirmed.value || paBlockedByCalOrLoopback.value;
 });
 
@@ -1097,7 +1098,11 @@ onMounted(() => {
                         :style="tintStyle(paBlockedByCalOrLoopback ? CYAN : AMBER, 9, 26)"
                     >
                         <p class="text-[11px] leading-relaxed" :style="{ color: SECONDARY_INK }">
-                            <template v-if="paBlockedByCalOrLoopback">
+                            <template v-if="state.paHardwareControlImplemented === false">
+                                <strong :style="{ color: AMBER }">Hardware GPIO Unwired (Fail-Closed):</strong>
+                                {{ state.paHardwareControlNote || 'P1.RF_EN hardware GPIO write (/debug/hw/xmass_ctrl/0/reg) is not implemented — PA arming is disabled.' }}
+                            </template>
+                            <template v-else-if="paBlockedByCalOrLoopback">
                                 <strong :style="{ color: CYAN }">Zero-RF Protection Active:</strong> `P1.RF_EN` is automatically
                                 locked OFF while internal loopback (`RF_LB_SW`), calibration (`RF_CAL`), or Zener noise (`RF_NOISE_EN`) is active.
                             </template>

@@ -225,16 +225,60 @@ function applyState(next: UsdrStateResponse, forceSync = false, skipConfigInputs
         }
     }
     if (next.liveSensors && props.commandController) {
-        props.commandController.applyReadback(
+        props.commandController.applyReadback<Partial<UsdrPassiveConfig>, NonNullable<UsdrStateResponse['liveSensors']>>(
             'usdr:config',
-            {
-                centerFreqHz: next.liveSensors.actualFreqHz,
-                sampleRateHz: next.liveSensors.actualSampleRateHz,
-            },
-            (accepted: Partial<UsdrPassiveConfig>, observed: { centerFreqHz: number; sampleRateHz: number }) => {
-                const freqOk = accepted.centerFreqHz === undefined || Math.abs(accepted.centerFreqHz - observed.centerFreqHz) <= 1000;
-                const rateOk = accepted.sampleRateHz === undefined || Math.abs(accepted.sampleRateHz - observed.sampleRateHz) <= 1000;
-                return freqOk && rateOk;
+            next.liveSensors,
+            (accepted, observed) => {
+                const keys = Object.keys(accepted) as Array<keyof UsdrPassiveConfig>;
+                if (keys.length === 0) return 'unverifiable';
+                if (next.readbackMismatch) return 'mismatch';
+
+                for (const key of keys) {
+                    const wanted = accepted[key];
+                    if (wanted === undefined) continue;
+                    switch (key) {
+                        case 'centerFreqHz':
+                            if (typeof observed.actualFreqHz !== 'number') return 'unverifiable';
+                            if (Math.abs((wanted as number) - observed.actualFreqHz) > 1000) return 'mismatch';
+                            break;
+                        case 'sampleRateHz':
+                            if (typeof observed.actualSampleRateHz !== 'number') return 'unverifiable';
+                            if (Math.abs((wanted as number) - observed.actualSampleRateHz) > 1000) return 'mismatch';
+                            break;
+                        case 'bandwidthHz':
+                            if (typeof observed.actualBandwidthHz !== 'number') return 'unverifiable';
+                            if (Math.abs((wanted as number) - observed.actualBandwidthHz) > 1000) return 'mismatch';
+                            break;
+                        case 'lnaDb':
+                            if (typeof observed.lnaDb !== 'number') return 'unverifiable';
+                            if (wanted !== observed.lnaDb) return 'mismatch';
+                            break;
+                        case 'vga1Db':
+                            if (typeof observed.vga1Db !== 'number') return 'unverifiable';
+                            if (wanted !== observed.vga1Db) return 'mismatch';
+                            break;
+                        case 'vga2Db':
+                            if (typeof observed.vga2Db !== 'number') return 'unverifiable';
+                            if (wanted !== observed.vga2Db) return 'mismatch';
+                            break;
+                        case 'rxAntenna':
+                            if (typeof observed.rxAntenna !== 'string') return 'unverifiable';
+                            if (wanted !== observed.rxAntenna) return 'mismatch';
+                            break;
+                        case 'clockSource':
+                            if (typeof observed.clockSource !== 'string') return 'unverifiable';
+                            if (wanted !== observed.clockSource) return 'mismatch';
+                            break;
+                        case 'dcRemoval':
+                            if (typeof observed.dcRemoval !== 'boolean') return 'unverifiable';
+                            if (wanted !== observed.dcRemoval) return 'mismatch';
+                            break;
+                        default:
+                            // Fields without hardware sensor readback (e.g. bus, linkFormat) stay acknowledged/unverified
+                            return 'unverifiable';
+                    }
+                }
+                return 'verified';
             },
             next.readbackMismatch ?? undefined,
         );
@@ -307,7 +351,15 @@ async function patchConfig(patch: Partial<UsdrPassiveConfig>) {
             {
                 label: 'Update Passive RX config',
                 requestedValue: patch,
-                extractAccepted: (res) => res.config,
+                extractAccepted: (res) => {
+                    const acceptedSubset: Partial<UsdrPassiveConfig> = {};
+                    for (const key of Object.keys(patch) as Array<keyof UsdrPassiveConfig>) {
+                        if (patch[key] !== undefined) {
+                            (acceptedSubset as Record<string, unknown>)[key] = res.config[key];
+                        }
+                    }
+                    return acceptedSubset;
+                },
                 onAccepted: (res) => {
                     if (gen !== configGeneration.value) return;
                     applyState(res, true);

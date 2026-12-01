@@ -105,6 +105,7 @@ export function makeDefaultFixtureState() {
                 stateVersion: 1,
                 safetyEpoch: 0,
                 estopInProgress: false,
+                pendingTeardownHandlers: [],
                 lastEstopAt: null,
                 lastHandlerErrors: [],
                 safeRxOnly: true,
@@ -256,6 +257,8 @@ export function makeDefaultFixtureState() {
                 hardwareDetectedCount: 0,
                 detectedNodes: [],
                 tools: { usdrDmCreate: true, usdrRegisters: true, soapySdrUtil: true },
+                paHardwareControlImplemented: false,
+                paHardwareControlNote: 'P1.RF_EN GPIO write (/debug/hw/xmass_ctrl/0/reg) is not wired; PA arming is fail-closed.',
                 activeProfileId: 'gsm-tri-rat-guard',
                 profiles: [
                     {

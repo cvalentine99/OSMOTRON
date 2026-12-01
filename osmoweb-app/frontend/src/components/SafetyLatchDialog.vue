@@ -141,6 +141,12 @@ onBeforeUnmount(() => {
                         </template>
                         <template v-else>No active thermal readings</template>
                     </dd>
+                    <template v-if="safetyStatus?.estopInProgress">
+                        <dt>Teardown</dt>
+                        <dd :style="{ color: AMBER }">
+                            In progress{{ safetyStatus.pendingTeardownHandlers?.length ? ` (${safetyStatus.pendingTeardownHandlers.join(', ')})` : '' }} — clear locked until settled
+                        </dd>
+                    </template>
                 </dl>
 
                 <div v-if="clearError" class="rounded p-3 text-xs font-mono" role="alert" :style="tintStyle(RED, 14, 34)">
@@ -176,11 +182,11 @@ onBeforeUnmount(() => {
                         type="button"
                         class="runtime-button inline-flex items-center gap-1.5 rounded px-3.5 py-1.5 text-xs font-bold uppercase tracking-wider"
                         :style="tintStyle(GOLD, 16, 36)"
-                        :disabled="!confirmed || busy"
+                        :disabled="!confirmed || busy || Boolean(safetyStatus?.estopInProgress)"
                         @click="emit('confirm-clear')"
                     >
                         <ShieldCheck class="w-4 h-4" />
-                        {{ busy ? 'Clearing...' : 'Request Latch Clear' }}
+                        {{ safetyStatus?.estopInProgress ? 'Teardown Active...' : (busy ? 'Clearing...' : 'Request Latch Clear') }}
                     </button>
                 </div>
             </section>

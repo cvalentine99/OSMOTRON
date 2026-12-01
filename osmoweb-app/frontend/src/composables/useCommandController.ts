@@ -37,10 +37,10 @@ export function createCommandController() {
         return (records[resourceKey] as CommandRecord<T> | undefined) ?? null;
     }
 
-    function applyReadback<T>(
+    function applyReadback<T, TObs = T>(
         resourceKey: string,
-        observedValue: T,
-        matches: (accepted: T, observed: T) => boolean,
+        observedValue: TObs,
+        matches: (accepted: T, observed: TObs) => boolean | 'verified' | 'mismatch' | 'unverifiable',
         mismatchDetail?: string,
     ): void {
         const current = records[resourceKey] as CommandRecord<T> | undefined;
@@ -49,11 +49,18 @@ export function createCommandController() {
             return;
         }
         const expected = current.acceptedValue !== undefined ? current.acceptedValue : current.requestedValue;
-        if (matches(expected, observedValue)) {
+        const outcome = matches(expected, observedValue);
+        if (outcome === 'unverifiable') {
+            records[resourceKey] = {
+                ...current,
+                status: 'acknowledged',
+                mismatchDetail: undefined,
+            };
+        } else if (outcome === true || outcome === 'verified') {
             records[resourceKey] = {
                 ...current,
                 status: 'verified',
-                verifiedValue: observedValue,
+                verifiedValue: observedValue as unknown as T,
                 mismatchDetail: undefined,
                 settledAtMs: Date.now(),
             };
@@ -61,7 +68,7 @@ export function createCommandController() {
             records[resourceKey] = {
                 ...current,
                 status: 'readback_mismatch',
-                verifiedValue: observedValue,
+                verifiedValue: observedValue as unknown as T,
                 mismatchDetail: mismatchDetail ?? 'Hardware readback differs from accepted value',
                 settledAtMs: Date.now(),
             };
