@@ -778,13 +778,22 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
 
             proc.on('error', (err: Error) => {
                 if (this.child !== proc) return;
+                const stillAlive = proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null;
+                this.lastError = err.message;
+                if (stillAlive) {
+                    // Signal-delivery / IPC error on a live child (e.g. EPERM): retain handle,
+                    // bus claim, and active/stopping status until actual OS exit is observed.
+                    this.stateVersions.bump();
+                    this.pushLog('system', 'error', `srsenb runtime error (process still active): ${err.message}`);
+                    this.broadcast({ type: 'LTE_STATE', state: this.getState() });
+                    return;
+                }
                 this.child = undefined;
                 this.sessionId = null;
                 sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
                 this.stopMetricsPolling();
                 this.status = 'error';
                 this.s1Status = 'disconnected';
-                this.lastError = err.message;
                 this.stateVersions.bump();
                 this.pushLog('system', 'error', `srsenb spawn error: ${err.message}`);
                 this.broadcast({ type: 'LTE_STATE', state: this.getState() });
@@ -866,22 +875,32 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
         await new Promise<void>((resolve) => {
             let settled = false;
             let killTimer: ReturnType<typeof setTimeout> | undefined;
+            const onError = (err: Error) => {
+                const absent = proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null;
+                if (absent) {
+                    done();
+                    return;
+                }
+                // Signal-delivery error (e.g. EPERM) on a live child: keep teardown pending
+                // and allow SIGKILL escalation / retries to proceed.
+                this.pushLog('system', 'error', `E-STOP: srsENB emitted runtime error while still alive: ${err.message}`);
+            };
             const done = () => {
                 if (settled) return;
                 settled = true;
                 if (killTimer) clearTimeout(killTimer);
                 proc.off('exit', done);
-                proc.off('error', done);
+                proc.off('error', onError);
                 resolve();
             };
 
-            if (proc.exitCode !== null || proc.signalCode !== null) {
+            if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) {
                 done();
                 return;
             }
 
             proc.once('exit', done);
-            proc.once('error', done);
+            proc.on('error', onError);
 
             const sendSignal = (sig: NodeJS.Signals): void => {
                 try {

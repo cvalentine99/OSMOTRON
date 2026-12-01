@@ -1364,20 +1364,28 @@ export class XmassService implements OnModuleDestroy {
             await new Promise<void>((resolveStop) => {
                 let settled = false;
                 let killTimer: ReturnType<typeof setTimeout> | undefined;
+                const onError = (err: Error) => {
+                    const absent = proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null;
+                    if (absent) {
+                        done();
+                        return;
+                    }
+                    this.logger.warn(`E-STOP: xMASS capture emitted runtime error while still alive: ${err.message}`);
+                };
                 const done = () => {
                     if (settled) return;
                     settled = true;
                     if (killTimer) clearTimeout(killTimer);
                     proc.off('exit', done);
-                    proc.off('error', done);
+                    proc.off('error', onError);
                     resolveStop();
                 };
-                if (proc.exitCode !== null || proc.signalCode !== null) {
+                if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) {
                     done();
                     return;
                 }
                 proc.once('exit', done);
-                proc.once('error', done);
+                proc.on('error', onError);
 
                 const sendSignal = (sig: NodeJS.Signals): void => {
                     try {
@@ -1503,6 +1511,11 @@ export class XmassService implements OnModuleDestroy {
         });
 
         proc.on('error', (err: Error) => {
+            const stillAlive = proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null;
+            if (stillAlive) {
+                this.logger.warn(`xMASS spectrum capture emitted runtime error while still active: ${err.message}`);
+                return;
+            }
             this.logger.warn(`xMASS spectrum capture spawn error: ${err.message}`);
             if (this.hardwareProc === proc) {
                 this.hardwareProc = undefined;

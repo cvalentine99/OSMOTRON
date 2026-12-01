@@ -259,6 +259,11 @@ setInterval(() => {}, 1000);
                 assert.ok(pid && pid > 0, 'Expected running stubborn srsENB shim PID');
                 await sleep(120);
 
+                // General proc.on('error') on a live child (e.g. kill EPERM) MUST preserve this.child & active status
+                lte.child.emit('error', Object.assign(new Error('kill EPERM'), { code: 'EPERM', syscall: 'kill' }));
+                assert.ok(lte.child, 'Live child handle must not be cleared on runtime EPERM error');
+                assert.equal(lte.getState().pid, pid);
+
                 const t0 = Date.now();
                 const status = await sharedHardwareSafetyService.triggerEmergencyStop('Stubborn srsENB E-STOP test');
                 const elapsedMs = Date.now() - t0;
@@ -441,7 +446,7 @@ setInterval(() => {}, 1000);
             sharedWaveletBusRegistry.clear();
             sharedHardwareSafetyService.setHandlerTimeoutForTest(90);
 
-            const makeStuckProc = (pid) => {
+            const makeStuckProc = (pid, emitEpermOnSigterm = false) => {
                 const emitter = new EventEmitter();
                 emitter.pid = pid;
                 emitter.exitCode = null;
@@ -449,6 +454,11 @@ setInterval(() => {}, 1000);
                 emitter.signals = [];
                 emitter.kill = (sig) => {
                     emitter.signals.push(sig);
+                    if (emitEpermOnSigterm && sig === 'SIGTERM') {
+                        const err = Object.assign(new Error('kill EPERM'), { code: 'EPERM', syscall: 'kill' });
+                        queueMicrotask(() => emitter.emit('error', err));
+                        return false;
+                    }
                     return true;
                 };
                 return emitter;
@@ -461,9 +471,11 @@ setInterval(() => {}, 1000);
             usdr.setEmergencyKillDelayForTest(25);
             xmass.setEmergencyKillDelayForTest(25);
 
-            const stuckLte = makeStuckProc(41001);
-            const stuckUsdr = makeStuckProc(41002);
-            const stuckXmass = makeStuckProc(41003);
+            // Emit EPERM error on SIGTERM to prove signal-delivery errors on live PIDs
+            // NEVER settle teardown, skip SIGKILL escalation, or discard handles/bus claims!
+            const stuckLte = makeStuckProc(41001, true);
+            const stuckUsdr = makeStuckProc(41002, true);
+            const stuckXmass = makeStuckProc(41003, true);
 
             try {
                 // Simulate active processes stuck in uninterruptible driver I/O (ignoring SIGTERM and SIGKILL)
