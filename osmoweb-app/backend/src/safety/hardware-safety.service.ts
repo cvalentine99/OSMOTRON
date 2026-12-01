@@ -271,7 +271,6 @@ export class HardwareSafetyService implements OnModuleDestroy {
                         this.recordEvent('critical', 'estop', `E-STOP handler "${name}" ${errText}`);
                         resolveTask();
                     }, timeoutMs);
-                    if (typeof timer.unref === 'function') timer.unref();
 
                     Promise.resolve()
                         .then(() => fn(reason))

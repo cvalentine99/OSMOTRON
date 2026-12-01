@@ -1,7 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import WebSocket from 'ws';
@@ -103,6 +104,9 @@ describe('Wavelet uSDR Zero-RF Passive RX & Deep RFIC Guards', () => {
         );
         try {
             await svc.onModuleInit();
+            // Ensure bus-contention guard is exercised even on CI runners without host python3-soapysdr
+            svc.python3Bin = '/usr/bin/python3';
+            svc.pythonSoapyReady = true;
             await assert.rejects(
                 () => svc.startRx(),
                 (err) => err instanceof ConflictException && /srsENB/i.test(err.message),
@@ -186,6 +190,17 @@ describe('Wavelet uSDR Zero-RF Passive RX & Deep RFIC Guards', () => {
 
         // End-to-end reverse check on LteService: if Passive RX holds usb@1/3/14, LteService.start rejects with 409 Conflict
         sharedWaveletBusRegistry.clear();
+        const tmpSrsDir = mkdtempSync(join(tmpdir(), 'osmotron-usdr-lock-'));
+        const fakeBin = join(tmpSrsDir, 'srsenb');
+        writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n');
+        chmodSync(fakeBin, 0o755);
+        writeFileSync(join(tmpSrsDir, 'enb.conf'), '');
+        writeFileSync(join(tmpSrsDir, 'sib.conf'), '');
+        writeFileSync(join(tmpSrsDir, 'rb.conf'), '');
+        const prevSrsBin = process.env.SRS_ENB_BIN;
+        const prevSrsConf = process.env.SRS_CONFIG_DIR;
+        process.env.SRS_ENB_BIN = fakeBin;
+        process.env.SRS_CONFIG_DIR = tmpSrsDir;
         const lte = new LteService();
         try {
             lte.waveletDevices = [
@@ -201,6 +216,11 @@ describe('Wavelet uSDR Zero-RF Passive RX & Deep RFIC Guards', () => {
         } finally {
             sharedWaveletBusRegistry.clear();
             lte.onModuleDestroy();
+            if (prevSrsBin === undefined) delete process.env.SRS_ENB_BIN;
+            else process.env.SRS_ENB_BIN = prevSrsBin;
+            if (prevSrsConf === undefined) delete process.env.SRS_CONFIG_DIR;
+            else process.env.SRS_CONFIG_DIR = prevSrsConf;
+            rmSync(tmpSrsDir, { recursive: true, force: true });
         }
     });
 });
