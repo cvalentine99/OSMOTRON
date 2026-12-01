@@ -19,7 +19,7 @@
         "build": "npm run build --prefix frontend && npm run build --prefix backend",
         "test": "npm run test --prefix backend && npm run test --prefix frontend"
     },
-    "overrides": {
+    "dependencies": {
         "@websdr/core": "file:../packages/core",
         "@websdr/frontend-core": "file:../packages/frontend-core",
         "@websdr/nestjs-microservice": "file:../packages/nestjs-microservice",
@@ -29,6 +29,11 @@
         "@osmoweb/frontend-core": "file:../osmoweb/packages/frontend-core",
         "@osmoweb/nestjs-microservice": "file:../osmoweb/packages/nestjs-microservice",
         "@osmoweb/vue3-components": "file:../osmoweb/packages/vue3-components"
+    },
+    "overrides": {
+        "qs": "^6.17.1",
+        "serialize-javascript": "^7.1.4",
+        "minimatch@>=7.0.0 <11.0.8": "^11.0.10"
     },
     "devDependencies": {
         "concurrently": "^10.0.1"

@@ -22,7 +22,16 @@ function copyDir(src, dest, skipFiles = []) {
 (function main() {
     try {
         console.log('Copying osmo-bts-trx-websdr files...');
-        copyDir(path.join(pkgRoot, 'src', 'osmo-bts-trx-websdr'), path.join(pkgRoot, 'dist', 'osmo-bts-trx-websdr'), ['pre.js']);
+        const distDir = path.join(pkgRoot, 'dist', 'osmo-bts-trx-websdr');
+        copyDir(path.join(pkgRoot, 'src', 'osmo-bts-trx-websdr'), distDir, ['pre.js']);
+        const distJs = path.join(distDir, 'osmo-bts-trx-websdr.js');
+        if (fs.existsSync(distJs)) {
+            const raw = fs.readFileSync(distJs, 'utf8');
+            const rewritten = raw.replace(/from\s+['"]@\/osmo\/osmo(?:\.ts)?['"]/g, "from '../osmo/osmo.js'");
+            if (rewritten !== raw) {
+                fs.writeFileSync(distJs, rewritten, 'utf8');
+            }
+        }
         process.exit(0);
     } catch (e) {
         console.error(e);

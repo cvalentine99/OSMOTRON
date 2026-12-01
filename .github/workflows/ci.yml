@@ -66,9 +66,8 @@ jobs:
       run: |
         npm ci
         npm run build
-        npm ci --prefix osmoweb
-        npm run build --prefix osmoweb
-        npm ci --prefix osmoweb-app
+        (cd osmoweb && npm ci && npm run build && npm run test:all)
+        (cd osmoweb-app && npm ci)
 
     - name: Ensure headless Chromium binary for offline browser QA
       run: |
@@ -84,7 +83,7 @@ jobs:
         npm run test --prefix osmoweb-app/backend
         npm run test:guards --prefix osmoweb-app/frontend
 
-    - name: Run offline browser behavioral & adversarial QA suites (Cases A-E, T01-T13, AQ01-AQ04)
+    - name: Run offline browser behavioral & adversarial QA suites (Cases A-E, T01-T13, AQ01-AQ06)
       run: npm run test:browser --prefix osmoweb-app/frontend
 
     - name: Run xMASS hardware safety super-verifier (--shadow)

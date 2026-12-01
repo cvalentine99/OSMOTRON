@@ -43,11 +43,16 @@
         "test:coverage": "vitest run --coverage",
         "test:ui": "vitest --ui"
     },
-    "overrides": {
+    "dependencies": {
         "@websdr/core": "file:../packages/core",
         "@websdr/frontend-core": "file:../packages/frontend-core",
         "@websdr/nestjs-microservice": "file:../packages/nestjs-microservice",
         "@websdr/vue3-components": "file:../packages/vue3-components"
+    },
+    "overrides": {
+        "qs": "^6.17.1",
+        "serialize-javascript": "^7.1.4",
+        "minimatch@>=7.0.0 <11.0.8": "^11.0.10"
     },
     "devDependencies": {
         "@mermaid-js/mermaid-cli": "^11.15.0",
