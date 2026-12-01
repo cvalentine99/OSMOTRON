@@ -209,8 +209,9 @@ describe('Wavelet uSDR Zero-RF Passive RX & Deep RFIC Guards', () => {
             lte.updateConfig({ backend: 'soapy-usdr', waveletBus: 'usb@1/3/14' });
             sharedWaveletBusRegistry.claim('usb@1/3/14', 'Passive RX Analyzer (uSDR)');
 
+            const operatorActor = { sub: 'usdr-test-op', roles: ['operator'] };
             await assert.rejects(
-                () => lte.start({ rfContainmentConfirmed: true }),
+                () => lte.start({ rfContainmentConfirmed: true }, operatorActor),
                 (err) => err instanceof ConflictException && /Passive RX Analyzer/i.test(err.message),
             );
         } finally {

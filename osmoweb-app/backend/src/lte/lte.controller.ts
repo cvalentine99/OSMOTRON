@@ -1,7 +1,6 @@
 import { BadRequestException, Body, Controller, Get, Param, Post, Put, Req, Res, UseGuards } from '@nestjs/common';
 import type { Response } from 'express';
 import { JwtAuthGuard } from '@websdr/nestjs-microservice';
-import { assertOperatorRole } from '../common/operator-role.guard';
 import type { AuthenticatedUserLike } from '../common/operator-role.guard';
 import { LteService } from './lte.service';
 import type { LteStateResponse, StartLteInput, UpdateLteConfigInput } from './lte.types';
@@ -31,10 +30,9 @@ export class LteController {
         @Req() req: { user?: AuthenticatedUserLike },
         @Body() body?: StartLteInput,
     ): Promise<LteStateResponse> {
-        if (this.lteService.getState().config.backend === 'soapy-usdr') {
-            assertOperatorRole(req?.user, 'start physical 4G LTE RF transmission (soapy-usdr)');
-        }
-        return this.lteService.start(body);
+        // Carry the authenticated user into the serialized start operation so
+        // physical backend authorization is evaluated against the exact launch config.
+        return this.lteService.start(body, req?.user);
     }
 
     @Post('stop')

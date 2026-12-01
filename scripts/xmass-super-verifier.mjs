@@ -310,6 +310,7 @@ process.on('SIGTERM', () => { clearInterval(timer); process.exit(0); });
         const xmass = new XmassService();
         const lte = new LteService();
         const usdr = new UsdrService(lte);
+        const operatorActor = { sub: 'shadow-verifier', roles: ['operator'] };
 
         try {
             await lte.onModuleInit();
@@ -333,14 +334,14 @@ process.on('SIGTERM', () => { clearInterval(timer); process.exit(0); });
                 process.env.OSMOTRON_MAX_TX_GAIN_DB = '0';
 
                 await assert.rejects(
-                    () => xmass.updateBoard({ p1: { rfEn: true }, rfContainmentConfirmed: true }),
+                    () => xmass.updateBoard({ p1: { rfEn: true }, rfContainmentConfirmed: true }, operatorActor),
                     (e) => e.getStatus?.() === 403,
                 );
                 assert.equal(xmass.getState().p1.rfEn, false);
 
                 lte.updateConfig({ backend: 'soapy-usdr', waveletBus: 'pci/dev/usdr2', txGainDb: 0 });
                 await assert.rejects(
-                    () => lte.start({ rfContainmentConfirmed: true }),
+                    () => lte.start({ rfContainmentConfirmed: true }, operatorActor),
                     (e) => e.getStatus?.() === 403,
                 );
                 assert.equal(lte.getState().status, 'stopped');
@@ -361,7 +362,7 @@ process.on('SIGTERM', () => { clearInterval(timer); process.exit(0); });
                 process.env.OSMOTRON_MAX_TX_GAIN_DB = '0';
                 lte.updateConfig({ backend: 'soapy-usdr', waveletBus: 'pci/dev/usdr2', txGainDb: 12 });
                 await assert.rejects(
-                    () => lte.start({ rfContainmentConfirmed: true }),
+                    () => lte.start({ rfContainmentConfirmed: true }, operatorActor),
                     (e) => e.getStatus?.() === 403 && /MAX_TX_GAIN_DB/i.test(e.message),
                 );
                 lte.updateConfig({ txGainDb: 0 });
@@ -377,13 +378,13 @@ process.on('SIGTERM', () => { clearInterval(timer); process.exit(0); });
 
                 // Same-slot collisions on Slot B must ALL reject with 409 Conflict!
                 lte.updateConfig({ backend: 'soapy-usdr', waveletBus: 'pci/dev/usdr1', txGainDb: 0 });
-                await assert.rejects(() => lte.start({ rfContainmentConfirmed: true }), (e) => e.getStatus?.() === 409);
+                await assert.rejects(() => lte.start({ rfContainmentConfirmed: true }, operatorActor), (e) => e.getStatus?.() === 409);
                 assert.throws(() => xmass.startSpectrumStream('B', 'rx'), (e) => e.getStatus?.() === 409);
                 await assert.rejects(() => xmass.runZeroRfCalibration('LO'), (e) => e.getStatus?.() === 409);
 
                 // Distinct slots (Slot C for LTE + Slot D for xMASS Spectrum) MUST run concurrently!
                 lte.updateConfig({ backend: 'soapy-usdr', waveletBus: 'pci/dev/usdr2', txGainDb: 0 });
-                await lte.start({ rfContainmentConfirmed: true });
+                await lte.start({ rfContainmentConfirmed: true }, operatorActor);
                 xmass.startSpectrumStream('D', 'rx');
                 await new Promise((r) => setTimeout(r, 120));
 
@@ -399,7 +400,7 @@ process.on('SIGTERM', () => { clearInterval(timer); process.exit(0); });
                 // Verify xMASS PA arming fails closed (501) until hardware GPIO actuation is wired
                 assert.equal(xmass.getState().paHardwareControlImplemented, false);
                 await assert.rejects(
-                    () => xmass.updateBoard({ p1: { rfEn: true }, rfContainmentConfirmed: true }),
+                    () => xmass.updateBoard({ p1: { rfEn: true }, rfContainmentConfirmed: true }, operatorActor),
                     (e) => e.getStatus?.() === 501,
                 );
                 assert.equal(xmass.getState().p1.rfEn, false);
@@ -413,7 +414,7 @@ process.on('SIGTERM', () => { clearInterval(timer); process.exit(0); });
 
                 // Must refuse PA re-arm (403) & refuse clear while still hot
                 await assert.rejects(
-                    () => xmass.updateBoard({ p1: { rfEn: true }, rfContainmentConfirmed: true }),
+                    () => xmass.updateBoard({ p1: { rfEn: true }, rfContainmentConfirmed: true }, operatorActor),
                     (e) => e.getStatus?.() === 403,
                 );
                 assert.throws(() => sharedHardwareSafetyService.clearSafetyLatch());

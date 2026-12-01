@@ -19,6 +19,8 @@ import {
     StateVersionTracker,
 } from '../common/command-coordinator';
 import { canonicalWaveletDeviceId } from '../common/hardware-identity';
+import { assertOperatorRole } from '../common/operator-role.guard';
+import type { AuthenticatedUserLike } from '../common/operator-role.guard';
 import { sharedWaveletBusRegistry } from '../common/wavelet-bus-registry';
 import { sharedHardwareSafetyService } from '../safety/hardware-safety.service';
 import {
@@ -156,6 +158,8 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
     private readonly listeners = new Set<(msg: LteStreamMessage) => void>();
     private readonly unregisterEstop: () => void;
     private emergencyKillDelayMs = 1500;
+    private launchInProgress = false;
+    private readonly estopKillEscalated = new WeakSet<ChildProcess>();
 
     constructor() {
         this.runtimeDir = process.env.LTE_RUNTIME_DIR || join(tmpdir(), 'osmoweb-lte-enb');
@@ -455,7 +459,7 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
     }
 
     updateConfig(input: UpdateLteConfigInput): LteStateResponse {
-        if (this.status === 'starting' || this.status === 'running' || this.status === 'stopping') {
+        if (this.launchInProgress || this.status === 'starting' || this.status === 'running' || this.status === 'stopping') {
             throw new ConflictException('Stop the running srsENB instance before modifying LTE configuration');
         }
         this.stateVersions.assertExpectedVersion(input.expectedVersion, '4G LTE eNodeB');
@@ -609,11 +613,11 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
         return state;
     }
 
-    async start(input?: StartLteInput): Promise<LteStateResponse> {
-        return this.serializer.runExclusive(() => this.startUnlocked(input));
+    async start(input?: StartLteInput, actor?: AuthenticatedUserLike): Promise<LteStateResponse> {
+        return this.serializer.runExclusive(() => this.startUnlocked(input, actor));
     }
 
-    private async startUnlocked(input?: StartLteInput): Promise<LteStateResponse> {
+    private async startUnlocked(input?: StartLteInput, actor?: AuthenticatedUserLike): Promise<LteStateResponse> {
         const startEpoch = sharedHardwareSafetyService.getSafetyEpoch();
         if (this.status === 'starting' || this.status === 'running' || this.status === 'stopping') {
             throw new ConflictException('srsENB is already active');
@@ -622,190 +626,203 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
             throw new BadRequestException('Hardware E-STOP or thermal latch active: clear latch before starting srsENB.');
         }
 
-        // HARD RF CONTAINMENT INTERLOCK FOR PHYSICAL WAVELET HARDWARE (checked fail-fast before binary/config probes)
-        if (this.config.backend === 'soapy-usdr' && !input?.rfContainmentConfirmed) {
-            throw new BadRequestException(
-                'RF safety interlock blocked: rfContainmentConfirmed=true is required before radiating LTE on physical Wavelet uSDR/xMASS hardware.',
-            );
-        }
+        // Snapshot config inside the serialized launch operation and block concurrent updateConfig()
+        // so authorization, containment interlock, bus claim, and spawn args evaluate identical config.
+        this.launchInProgress = true;
+        const launchConfig: LteEnbConfig = { ...this.config };
+        try {
+            if (launchConfig.backend === 'soapy-usdr') {
+                assertOperatorRole(actor, 'start physical 4G LTE RF transmission (soapy-usdr)');
+            }
 
-        this.probeBinariesSync();
-        if (!this.srsenbBin) {
-            throw new BadRequestException('srsenb binary not found (/usr/local/bin/srsenb)');
-        }
-        const paths = this.getRuntimePaths();
-        if (!existsSync(paths.baseConf) || !existsSync(paths.sibConf) || !existsSync(paths.rbConf)) {
-            throw new BadRequestException(`Missing srsRAN base configs under ${process.env.SRS_CONFIG_DIR || '/etc/srsran'}/{enb,sib,rb}.conf`);
-        }
+            // HARD RF CONTAINMENT INTERLOCK FOR PHYSICAL WAVELET HARDWARE (checked fail-fast before binary/config probes)
+            if (launchConfig.backend === 'soapy-usdr' && !input?.rfContainmentConfirmed) {
+                throw new BadRequestException(
+                    'RF safety interlock blocked: rfContainmentConfirmed=true is required before radiating LTE on physical Wavelet uSDR/xMASS hardware.',
+                );
+            }
 
-        if (this.config.backend === 'soapy-usdr') {
-            if (!this.config.waveletBus) {
-                await this.discoverHardwareUnlocked();
+            this.probeBinariesSync();
+            if (!this.srsenbBin) {
+                throw new BadRequestException('srsenb binary not found (/usr/local/bin/srsenb)');
+            }
+            const paths = this.getRuntimePaths();
+            if (!existsSync(paths.baseConf) || !existsSync(paths.sibConf) || !existsSync(paths.rbConf)) {
+                throw new BadRequestException(`Missing srsRAN base configs under ${process.env.SRS_CONFIG_DIR || '/etc/srsran'}/{enb,sib,rb}.conf`);
+            }
+
+            if (launchConfig.backend === 'soapy-usdr') {
+                if (!launchConfig.waveletBus) {
+                    await this.discoverHardwareUnlocked();
+                    launchConfig.waveletBus = this.config.waveletBus;
+                }
+                if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+                    throw new ConflictException('srsENB start aborted because Hardware E-STOP fired during setup.');
+                }
+                const detected = this.waveletDevices.some((d) => d.bus === launchConfig.waveletBus);
+                if (!launchConfig.waveletBus || !detected) {
+                    throw new BadRequestException(
+                        'No Wavelet driver=usdr hardware detected by SoapySDR. Attach Wavelet uSDR/xMASS and click Re-scan, or switch to Zero-RF ZMQ Loopback.',
+                    );
+                }
+                const claim = sharedWaveletBusRegistry.claim(launchConfig.waveletBus, '4G LTE srsENB');
+                if (!claim.ok) {
+                    throw new ConflictException(
+                        `Wavelet device ${launchConfig.waveletBus} is currently held by ${claim.holder}. Stop it before starting 4G LTE srsENB on the same bus.`,
+                    );
+                }
+            }
+
+            await this.checkEpcStatus();
+            if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+                sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
+                throw new ConflictException('srsENB start aborted because Hardware E-STOP fired during EPC check.');
+            }
+            mkdirSync(this.runtimeDir, { recursive: true, mode: 0o700 });
+
+            // Reset stale per-session telemetry artifacts cleanly
+            for (const f of [paths.metricsCsv, paths.reportJson, paths.macPcap, paths.s1apPcap, paths.logFile]) {
+                try {
+                    if (existsSync(f)) unlinkSync(f);
+                } catch {
+                    // ignore
+                }
+            }
+            writeFileSync(paths.rrConf, buildSrsenbRrConf(launchConfig), { encoding: 'utf8', mode: 0o600 });
+
+            const args = buildSrsenbSpawnArgs(launchConfig, paths);
+            try {
+                sharedHardwareSafetyService.auditSrsenbSpawn(args, launchConfig.backend);
+            } catch (err) {
+                sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
+                throw err;
             }
             if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
-                throw new ConflictException('srsENB start aborted because Hardware E-STOP fired during setup.');
+                sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
+                throw new ConflictException('srsENB start aborted because Hardware E-STOP fired before spawn.');
             }
-            const detected = this.waveletDevices.some((d) => d.bus === this.config.waveletBus);
-            if (!this.config.waveletBus || !detected) {
-                throw new BadRequestException(
-                    'No Wavelet driver=usdr hardware detected by SoapySDR. Attach Wavelet uSDR/xMASS and click Re-scan, or switch to Zero-RF ZMQ Loopback.',
-                );
-            }
-            const claim = sharedWaveletBusRegistry.claim(this.config.waveletBus, '4G LTE srsENB');
-            if (!claim.ok) {
-                throw new ConflictException(
-                    `Wavelet device ${this.config.waveletBus} is currently held by ${claim.holder}. Stop it before starting 4G LTE srsENB on the same bus.`,
-                );
-            }
-        }
 
-        await this.checkEpcStatus();
-        if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
-            sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
-            throw new ConflictException('srsENB start aborted because Hardware E-STOP fired during EPC check.');
-        }
-        mkdirSync(this.runtimeDir, { recursive: true, mode: 0o700 });
+            this.status = 'starting';
+            this.s1Status = 'connecting';
+            this.startedAtMs = Date.now();
+            this.sessionId = generateRuntimeSessionId('lte');
+            this.lastExitCode = null;
+            this.lastError = null;
+            this.rfOverruns = 0;
+            this.rfUnderflows = 0;
+            this.rfLate = 0;
+            this.cellMetrics = null;
+            this.metricsHistory = [];
+            this.recentLogs = [];
 
-        // Reset stale per-session telemetry artifacts cleanly
-        for (const f of [paths.metricsCsv, paths.reportJson, paths.macPcap, paths.s1apPcap, paths.logFile]) {
-            try {
-                if (existsSync(f)) unlinkSync(f);
-            } catch {
-                // ignore
-            }
-        }
-        writeFileSync(paths.rrConf, buildSrsenbRrConf(this.config), { encoding: 'utf8', mode: 0o600 });
-
-        const args = buildSrsenbSpawnArgs(this.config, paths);
-        try {
-            sharedHardwareSafetyService.auditSrsenbSpawn(args, this.config.backend);
-        } catch (err) {
-            sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
-            throw err;
-        }
-        if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
-            sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
-            throw new ConflictException('srsENB start aborted because Hardware E-STOP fired before spawn.');
-        }
-
-        this.status = 'starting';
-        this.s1Status = 'connecting';
-        this.startedAtMs = Date.now();
-        this.sessionId = generateRuntimeSessionId('lte');
-        this.lastExitCode = null;
-        this.lastError = null;
-        this.rfOverruns = 0;
-        this.rfUnderflows = 0;
-        this.rfLate = 0;
-        this.cellMetrics = null;
-        this.metricsHistory = [];
-        this.recentLogs = [];
-
-        const band = resolveEarfcn(this.config.dlEarfcn);
-        this.pushLog(
-            'system',
-            'info',
-            `Launching srsENB (${this.config.backend === 'zmq-loopback' ? 'Zero-RF ZMQ Loopback' : `Wavelet USDR ${this.config.waveletBus}`}) · ${band.bandName} DL ${band.dlFreqMhz} MHz / UL ${band.ulFreqMhz} MHz · ${this.config.nPrb} PRB`,
-        );
-
-        const proc = spawn(this.srsenbBin, args, {
-            stdio: ['pipe', 'pipe', 'pipe'],
-            cwd: this.runtimeDir,
-        });
-        this.child = proc;
-
-        // Post-spawn E-STOP epoch re-verification
-        if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
-            try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-            this.child = undefined;
-            this.sessionId = null;
-            this.status = 'stopped';
-            this.s1Status = 'disconnected';
-            sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
-            this.stateVersions.bump();
-            throw new ConflictException('srsENB killed immediately because Hardware E-STOP fired mid-spawn.');
-        }
-
-        const handleChunk = (stream: 'stdout' | 'stderr', chunk: Buffer) => {
-            const text = chunk.toString('utf8');
-            for (const rawLine of text.split(/\r?\n/)) {
-                const line = rawLine.trim();
-                if (!line) continue;
-
-                // Track real RF late/underflow/overflow tokens emitted by srsENB (e.g., "LLL", "UU", "O")
-                if (/^[LUO]+$/.test(line)) {
-                    for (const ch of line) {
-                        if (ch === 'L') this.rfLate++;
-                        else if (ch === 'U') this.rfUnderflows++;
-                        else if (ch === 'O') this.rfOverruns++;
-                    }
-                    continue;
-                }
-
-                let level: LteLogEntry['level'] = 'info';
-                if (/error|failed|exception|fatal|unable/i.test(line)) level = 'error';
-                else if (/warn|refused|skipping/i.test(line)) level = 'warn';
-
-                if (/==== eNodeB started ===/i.test(line)) {
-                    this.status = 'running';
-                }
-                if (/S1 Setup (?:Response|complete)|Connected to MME/i.test(line)) {
-                    this.s1Status = 'connected';
-                } else if (/Failed to initiate S1 connection|S1 connection.*refused|MME.*disconnected/i.test(line)) {
-                    this.s1Status = 'connecting';
-                }
-
-                this.pushLog(stream, level, line);
-            }
-        };
-
-        proc.stdout?.on('data', (chunk: Buffer) => handleChunk('stdout', chunk));
-        proc.stderr?.on('data', (chunk: Buffer) => handleChunk('stderr', chunk));
-
-        proc.on('error', (err: Error) => {
-            if (this.child !== proc) return;
-            this.child = undefined;
-            this.sessionId = null;
-            sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
-            this.stopMetricsPolling();
-            this.status = 'error';
-            this.s1Status = 'disconnected';
-            this.lastError = err.message;
-            this.stateVersions.bump();
-            this.pushLog('system', 'error', `srsenb spawn error: ${err.message}`);
-            this.broadcast({ type: 'LTE_STATE', state: this.getState() });
-        });
-
-        proc.on('exit', (code, signal) => {
-            if (this.child !== proc) return;
-            const wasStopping = this.status === 'stopping';
-            this.child = undefined;
-            this.sessionId = null;
-            sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
-            this.stopMetricsPolling();
-            this.readLiveMetricsFiles(); // final flush of CSV/JSON/PCAP sizes
-            this.lastExitCode = code;
-            this.s1Status = 'disconnected';
-            if (wasStopping || code === 0 || signal === 'SIGINT' || signal === 'SIGTERM') {
-                this.status = 'stopped';
-            } else {
-                this.status = 'error';
-                this.lastError = `srsenb exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'none'})`;
-            }
-            this.stateVersions.bump();
+            const band = resolveEarfcn(launchConfig.dlEarfcn);
             this.pushLog(
                 'system',
-                this.status === 'error' ? 'error' : 'info',
-                `srsENB exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`,
+                'info',
+                `Launching srsENB (${launchConfig.backend === 'zmq-loopback' ? 'Zero-RF ZMQ Loopback' : `Wavelet USDR ${launchConfig.waveletBus}`}) · ${band.bandName} DL ${band.dlFreqMhz} MHz / UL ${band.ulFreqMhz} MHz · ${launchConfig.nPrb} PRB`,
             );
-            this.broadcast({ type: 'LTE_STATE', state: this.getState() });
-        });
 
-        this.startMetricsPolling();
-        this.stateVersions.bump();
-        const state = this.getState();
-        this.broadcast({ type: 'LTE_STATE', state });
-        return state;
+            const proc = spawn(this.srsenbBin, args, {
+                stdio: ['pipe', 'pipe', 'pipe'],
+                cwd: this.runtimeDir,
+            });
+            this.child = proc;
+
+            // Post-spawn E-STOP epoch re-verification
+            if (sharedHardwareSafetyService.getSafetyEpoch() !== startEpoch || sharedHardwareSafetyService.isLatched()) {
+                try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+                this.child = undefined;
+                this.sessionId = null;
+                this.status = 'stopped';
+                this.s1Status = 'disconnected';
+                sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
+                this.stateVersions.bump();
+                throw new ConflictException('srsENB killed immediately because Hardware E-STOP fired mid-spawn.');
+            }
+
+            const handleChunk = (stream: 'stdout' | 'stderr', chunk: Buffer) => {
+                const text = chunk.toString('utf8');
+                for (const rawLine of text.split(/\r?\n/)) {
+                    const line = rawLine.trim();
+                    if (!line) continue;
+
+                    // Track real RF late/underflow/overflow tokens emitted by srsENB (e.g., "LLL", "UU", "O")
+                    if (/^[LUO]+$/.test(line)) {
+                        for (const ch of line) {
+                            if (ch === 'L') this.rfLate++;
+                            else if (ch === 'U') this.rfUnderflows++;
+                            else if (ch === 'O') this.rfOverruns++;
+                        }
+                        continue;
+                    }
+
+                    let level: LteLogEntry['level'] = 'info';
+                    if (/error|failed|exception|fatal|unable/i.test(line)) level = 'error';
+                    else if (/warn|refused|skipping/i.test(line)) level = 'warn';
+
+                    if (/==== eNodeB started ===/i.test(line)) {
+                        this.status = 'running';
+                    }
+                    if (/S1 Setup (?:Response|complete)|Connected to MME/i.test(line)) {
+                        this.s1Status = 'connected';
+                    } else if (/Failed to initiate S1 connection|S1 connection.*refused|MME.*disconnected/i.test(line)) {
+                        this.s1Status = 'connecting';
+                    }
+
+                    this.pushLog(stream, level, line);
+                }
+            };
+
+            proc.stdout?.on('data', (chunk: Buffer) => handleChunk('stdout', chunk));
+            proc.stderr?.on('data', (chunk: Buffer) => handleChunk('stderr', chunk));
+
+            proc.on('error', (err: Error) => {
+                if (this.child !== proc) return;
+                this.child = undefined;
+                this.sessionId = null;
+                sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
+                this.stopMetricsPolling();
+                this.status = 'error';
+                this.s1Status = 'disconnected';
+                this.lastError = err.message;
+                this.stateVersions.bump();
+                this.pushLog('system', 'error', `srsenb spawn error: ${err.message}`);
+                this.broadcast({ type: 'LTE_STATE', state: this.getState() });
+            });
+
+            proc.on('exit', (code, signal) => {
+                if (this.child !== proc) return;
+                const wasStopping = this.status === 'stopping';
+                this.child = undefined;
+                this.sessionId = null;
+                sharedWaveletBusRegistry.releaseAllForOwner('4G LTE srsENB');
+                this.stopMetricsPolling();
+                this.readLiveMetricsFiles(); // final flush of CSV/JSON/PCAP sizes
+                this.lastExitCode = code;
+                this.s1Status = 'disconnected';
+                if (wasStopping || code === 0 || signal === 'SIGINT' || signal === 'SIGTERM') {
+                    this.status = 'stopped';
+                } else {
+                    this.status = 'error';
+                    this.lastError = `srsenb exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'none'})`;
+                }
+                this.stateVersions.bump();
+                this.pushLog(
+                    'system',
+                    this.status === 'error' ? 'error' : 'info',
+                    `srsENB exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`,
+                );
+                this.broadcast({ type: 'LTE_STATE', state: this.getState() });
+            });
+
+            this.startMetricsPolling();
+            this.stateVersions.bump();
+            const state = this.getState();
+            this.broadcast({ type: 'LTE_STATE', state });
+            return state;
+        } finally {
+            this.launchInProgress = false;
+        }
     }
 
     async stop(): Promise<LteStateResponse> {
@@ -815,8 +832,10 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
     /**
      * Fast out-of-band emergency stop ladder for Hardware E-STOP / Thermal Cutoff:
      * sends SIGTERM immediately and escalates to SIGKILL within `emergencyKillDelayMs`
-     * (default 1500 ms, strictly inside HardwareSafetyService's 4000 ms deadline),
-     * resolving only after confirmed process exit.
+     * (default 1500 ms, strictly inside HardwareSafetyService's 4000 ms deadline).
+     * Never resolves, clears `this.child`, or releases bus claims until actual OS
+     * process exit is observed; HardwareSafetyService's response timeout bounds the
+     * HTTP E-STOP reply while retaining the teardown lock until exit confirms.
      */
     private async emergencyStopUnlocked(reason: string): Promise<void> {
         this.pushLog('system', 'error', `Emergency stop triggered: ${reason}`);
@@ -832,19 +851,27 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
             return;
         }
 
+        const alreadyEscalated = this.estopKillEscalated.has(proc);
         this.status = 'stopping';
         this.stateVersions.bump();
-        this.pushLog('system', 'error', `E-STOP: sending immediate SIGTERM to srsENB (SIGKILL fallback in ${this.emergencyKillDelayMs}ms)...`);
+        this.pushLog(
+            'system',
+            'error',
+            alreadyEscalated
+                ? 'E-STOP retry: re-sending SIGKILL to unexited srsENB (retaining teardown lock until exit)...'
+                : `E-STOP: sending immediate SIGTERM to srsENB (SIGKILL fallback in ${this.emergencyKillDelayMs}ms)...`,
+        );
         this.broadcast({ type: 'LTE_STATE', state: this.getState() });
 
         await new Promise<void>((resolve) => {
             let settled = false;
-            let postKillTimer: ReturnType<typeof setTimeout> | undefined;
+            let killTimer: ReturnType<typeof setTimeout> | undefined;
             const done = () => {
                 if (settled) return;
                 settled = true;
-                clearTimeout(killTimer);
-                if (postKillTimer) clearTimeout(postKillTimer);
+                if (killTimer) clearTimeout(killTimer);
+                proc.off('exit', done);
+                proc.off('error', done);
                 resolve();
             };
 
@@ -854,30 +881,48 @@ export class LteService implements OnModuleInit, OnModuleDestroy {
             }
 
             proc.once('exit', done);
-            try {
-                proc.kill('SIGTERM');
-            } catch {
-                done();
+            proc.once('error', done);
+
+            const sendSignal = (sig: NodeJS.Signals): void => {
+                try {
+                    proc.kill(sig);
+                } catch (err) {
+                    const code = (err as NodeJS.ErrnoException | null)?.code;
+                    if (code === 'ESRCH') {
+                        done();
+                    } else {
+                        this.pushLog(
+                            'system',
+                            'error',
+                            `E-STOP: failed to deliver ${sig} to srsENB (${err instanceof Error ? err.message : String(err)})`,
+                        );
+                    }
+                }
+            };
+
+            if (alreadyEscalated) {
+                sendSignal('SIGKILL');
                 return;
             }
 
-            const killTimer = setTimeout(() => {
+            sendSignal('SIGTERM');
+            if (settled) return;
+
+            killTimer = setTimeout(() => {
                 if (settled) return;
-                this.pushLog('system', 'error', 'E-STOP: srsENB ignored SIGTERM — sending SIGKILL');
-                try {
-                    proc.kill('SIGKILL');
-                } catch {
+                if (proc.exitCode !== null || proc.signalCode !== null) {
                     done();
                     return;
                 }
-                postKillTimer = setTimeout(() => {
-                    if (!settled) {
-                        done();
-                    }
-                }, 500);
-                if (typeof postKillTimer.unref === 'function') postKillTimer.unref();
+                this.estopKillEscalated.add(proc);
+                this.pushLog(
+                    'system',
+                    'error',
+                    'E-STOP: srsENB ignored SIGTERM — sending SIGKILL (retaining teardown lock until process exit is confirmed)',
+                );
+                sendSignal('SIGKILL');
+                // Intentionally keep handler pending until actual OS exit is observed.
             }, this.emergencyKillDelayMs);
-            if (typeof killTimer.unref === 'function') killTimer.unref();
         });
 
         if (this.child === proc) {

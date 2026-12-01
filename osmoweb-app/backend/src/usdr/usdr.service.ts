@@ -81,6 +81,8 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
     private lastFrameSummary: UsdrStateResponse['lastFrameSummary'] = null;
     private readbackMismatch: string | null = null;
     private readonly unregisterEstop: () => void;
+    private emergencyKillDelayMs = 1000;
+    private readonly estopKillEscalated = new WeakSet<ChildProcess>();
 
     private config: UsdrPassiveConfig = {
         bus: '',
@@ -114,6 +116,12 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
         this.unregisterEstop = sharedHardwareSafetyService.registerEmergencyStopHandler('UsdrService', async () => {
             await this.emergencyStopRxUnlocked();
         });
+    }
+
+    setEmergencyKillDelayForTest(delayMs: number): void {
+        if (Number.isFinite(delayMs) && delayMs >= 20) {
+            this.emergencyKillDelayMs = Math.round(delayMs);
+        }
     }
 
     async onModuleInit(): Promise<void> {
@@ -638,18 +646,20 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
             this.broadcast({ type: 'USDR_STATE', state: this.getState() });
             return;
         }
+        const alreadyEscalated = this.estopKillEscalated.has(proc);
         this.status = 'stopping';
         this.stateVersions.bump();
         this.broadcast({ type: 'USDR_STATE', state: this.getState() });
 
         await new Promise<void>((resolveStop) => {
             let settled = false;
-            let postKillTimer: ReturnType<typeof setTimeout> | undefined;
+            let killTimer: ReturnType<typeof setTimeout> | undefined;
             const done = () => {
                 if (settled) return;
                 settled = true;
-                clearTimeout(killTimer);
-                if (postKillTimer) clearTimeout(postKillTimer);
+                if (killTimer) clearTimeout(killTimer);
+                proc.off('exit', done);
+                proc.off('error', done);
                 resolveStop();
             };
 
@@ -658,24 +668,41 @@ export class UsdrService implements OnModuleInit, OnModuleDestroy {
                 return;
             }
             proc.once('exit', done);
-            try {
-                proc.kill('SIGTERM');
-            } catch {
-                done();
+            proc.once('error', done);
+
+            const sendSignal = (sig: NodeJS.Signals): void => {
+                try {
+                    proc.kill(sig);
+                } catch (err) {
+                    const code = (err as NodeJS.ErrnoException | null)?.code;
+                    if (code === 'ESRCH') {
+                        done();
+                    } else {
+                        this.logger.warn(
+                            `E-STOP: failed to deliver ${sig} to passive RX worker: ${err instanceof Error ? err.message : String(err)}`,
+                        );
+                    }
+                }
+            };
+
+            if (alreadyEscalated) {
+                sendSignal('SIGKILL');
                 return;
             }
-            const killTimer = setTimeout(() => {
+
+            sendSignal('SIGTERM');
+            if (settled) return;
+
+            killTimer = setTimeout(() => {
                 if (settled) return;
-                try {
-                    proc.kill('SIGKILL');
-                } catch {
+                if (proc.exitCode !== null || proc.signalCode !== null) {
                     done();
                     return;
                 }
-                postKillTimer = setTimeout(done, 400);
-                if (typeof postKillTimer.unref === 'function') postKillTimer.unref();
-            }, 1000);
-            if (typeof killTimer.unref === 'function') killTimer.unref();
+                this.estopKillEscalated.add(proc);
+                sendSignal('SIGKILL');
+                // Intentionally retain this.child, bus claim, and teardown lock until OS exit is observed.
+            }, this.emergencyKillDelayMs);
         });
 
         if (this.child === proc) {

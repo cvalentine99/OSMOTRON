@@ -18,6 +18,8 @@ import {
     StateVersionTracker,
 } from '../common/command-coordinator';
 import { canonicalWaveletDeviceId } from '../common/hardware-identity';
+import { assertOperatorRole } from '../common/operator-role.guard';
+import type { AuthenticatedUserLike } from '../common/operator-role.guard';
 import { sharedWaveletBusRegistry } from '../common/wavelet-bus-registry';
 import { sharedHardwareSafetyService } from '../safety/hardware-safety.service';
 import type {
@@ -360,6 +362,8 @@ export class XmassService implements OnModuleDestroy {
     private readonly serializer = new AsyncResourceSerializer();
     private readonly stateVersions = new StateVersionTracker();
     private readonly unregisterEstop: () => void;
+    private emergencyKillDelayMs = 1000;
+    private readonly estopKillEscalated = new WeakSet<ChildProcess>();
 
     constructor() {
         this.probeHardwareSync();
@@ -373,10 +377,26 @@ export class XmassService implements OnModuleDestroy {
         });
     }
 
+    setEmergencyKillDelayForTest(delayMs: number): void {
+        if (Number.isFinite(delayMs) && delayMs >= 20) {
+            this.emergencyKillDelayMs = Math.round(delayMs);
+        }
+    }
+
     onModuleDestroy(): void {
         this.unregisterEstop();
         this.p1.rfEn = false;
-        this.stopSpectrumStream();
+        if (this.hardwareProc) {
+            try {
+                this.hardwareProc.kill('SIGTERM');
+            } catch {
+                // ignore
+            }
+            this.hardwareProc = undefined;
+        }
+        sharedWaveletBusRegistry.releaseAllForOwner('xMASS PCIe Spectrum');
+        this.spectrumState.active = false;
+        this.spectrumState.sessionId = null;
     }
 
     subscribeSpectrum(listener: (frame: WireSpectrumFrame) => void): () => void {
@@ -784,11 +804,11 @@ export class XmassService implements OnModuleDestroy {
         return this.getState();
     }
 
-    async updateBoard(input: UpdateXmassBoardInput): Promise<XmassBoardState> {
-        return this.serializer.runExclusive(() => this.updateBoardUnlocked(input));
+    async updateBoard(input: UpdateXmassBoardInput, actor?: AuthenticatedUserLike): Promise<XmassBoardState> {
+        return this.serializer.runExclusive(() => this.updateBoardUnlocked(input, actor));
     }
 
-    private async updateBoardUnlocked(input: UpdateXmassBoardInput): Promise<XmassBoardState> {
+    private async updateBoardUnlocked(input: UpdateXmassBoardInput, actor?: AuthenticatedUserLike): Promise<XmassBoardState> {
         this.stateVersions.assertExpectedVersion(input.expectedVersion, 'xMASS board');
         const startEpoch = sharedHardwareSafetyService.getSafetyEpoch();
         // Stage all updates against copies so rejected 400 requests never partially mutate board state
@@ -906,6 +926,11 @@ export class XmassService implements OnModuleDestroy {
         // Auto-disarm PA if loopback, calibration, or noise source is enabled without an explicit PA-arm attempt
         if (input.p1?.rfEn !== true && (nextP1.rfLbSw === 1 || nextCalPath !== 0 || nextP1.rfNoiseEn || nextP1.rfCalSw === 1)) {
             nextP1.rfEn = false;
+        }
+
+        // Enforce operator authorization inside the serialized board update before any PA-arming check.
+        if (nextP1.rfEn) {
+            assertOperatorRole(actor, 'arm xMASS Power Amplifiers (P1.RF_EN)');
         }
 
         // Enforce schema-verified ext_xmass_ctrl.yaml hardware truth table + SAFE_RX_ONLY / E-STOP / Thermal locks
@@ -1274,8 +1299,11 @@ export class XmassService implements OnModuleDestroy {
                 `Slot ${upper} (${slot.devicePath}) is not detected on PCIe bus or usdr_dm_create is missing. Seat Wavelet xMASS PCIe hardware and click Re-scan.`,
             );
         }
-        if (sharedHardwareSafetyService.isLatched()) {
+        if (sharedHardwareSafetyService.isLatched() || sharedHardwareSafetyService.isEstopInProgress()) {
             throw new BadRequestException('Hardware E-STOP latched: clear E-STOP before starting xMASS spectrum stream.');
+        }
+        if (this.hardwareProc && this.hardwareProc.exitCode === null && this.hardwareProc.signalCode === null && this.estopKillEscalated.has(this.hardwareProc)) {
+            throw new ConflictException('Previous xMASS hardware capture process has not yet exited after E-STOP.');
         }
 
         this.stopSpectrumStream();
@@ -1305,8 +1333,18 @@ export class XmassService implements OnModuleDestroy {
 
     stopSpectrumStream(): XmassBoardState {
         if (this.hardwareProc) {
+            const proc = this.hardwareProc;
+            const stillRunning = proc.exitCode === null && proc.signalCode === null;
+            if (stillRunning && (sharedHardwareSafetyService.isEstopInProgress() || this.estopKillEscalated.has(proc))) {
+                try {
+                    proc.kill('SIGKILL');
+                } catch {
+                    // ignore
+                }
+                throw new ConflictException('xMASS hardware capture process is still pending E-STOP exit confirmation');
+            }
             try {
-                this.hardwareProc.kill('SIGTERM');
+                proc.kill('SIGTERM');
             } catch {
                 // ignore
             }
@@ -1322,14 +1360,16 @@ export class XmassService implements OnModuleDestroy {
     private async emergencyStopSpectrumStream(): Promise<void> {
         const proc = this.hardwareProc;
         if (proc) {
+            const alreadyEscalated = this.estopKillEscalated.has(proc);
             await new Promise<void>((resolveStop) => {
                 let settled = false;
-                let postKillTimer: ReturnType<typeof setTimeout> | undefined;
+                let killTimer: ReturnType<typeof setTimeout> | undefined;
                 const done = () => {
                     if (settled) return;
                     settled = true;
-                    clearTimeout(killTimer);
-                    if (postKillTimer) clearTimeout(postKillTimer);
+                    if (killTimer) clearTimeout(killTimer);
+                    proc.off('exit', done);
+                    proc.off('error', done);
                     resolveStop();
                 };
                 if (proc.exitCode !== null || proc.signalCode !== null) {
@@ -1337,24 +1377,41 @@ export class XmassService implements OnModuleDestroy {
                     return;
                 }
                 proc.once('exit', done);
-                try {
-                    proc.kill('SIGTERM');
-                } catch {
-                    done();
+                proc.once('error', done);
+
+                const sendSignal = (sig: NodeJS.Signals): void => {
+                    try {
+                        proc.kill(sig);
+                    } catch (err) {
+                        const code = (err as NodeJS.ErrnoException | null)?.code;
+                        if (code === 'ESRCH') {
+                            done();
+                        } else {
+                            this.logger.warn(
+                                `E-STOP: failed to deliver ${sig} to xMASS capture process: ${err instanceof Error ? err.message : String(err)}`,
+                            );
+                        }
+                    }
+                };
+
+                if (alreadyEscalated) {
+                    sendSignal('SIGKILL');
                     return;
                 }
-                const killTimer = setTimeout(() => {
+
+                sendSignal('SIGTERM');
+                if (settled) return;
+
+                killTimer = setTimeout(() => {
                     if (settled) return;
-                    try {
-                        proc.kill('SIGKILL');
-                    } catch {
+                    if (proc.exitCode !== null || proc.signalCode !== null) {
                         done();
                         return;
                     }
-                    postKillTimer = setTimeout(done, 400);
-                    if (typeof postKillTimer.unref === 'function') postKillTimer.unref();
-                }, 1000);
-                if (typeof killTimer.unref === 'function') killTimer.unref();
+                    this.estopKillEscalated.add(proc);
+                    sendSignal('SIGKILL');
+                    // Intentionally retain this.hardwareProc, bus claim, and teardown lock until OS exit is observed.
+                }, this.emergencyKillDelayMs);
             });
             if (this.hardwareProc === proc) {
                 this.hardwareProc = undefined;

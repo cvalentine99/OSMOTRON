@@ -187,8 +187,9 @@ describe('LteService Safety Interlocks, Atomic Config & Zero-RF ZMQ Lifecycle Gu
         const svc = new LteService();
         try {
             // Attempting soapy-usdr start without rfContainmentConfirmed=true MUST reject with 400
+            const operatorActor = { sub: 'lte-test-op', roles: ['operator'] };
             await assert.rejects(
-                () => svc.start({ rfContainmentConfirmed: false }),
+                () => svc.start({ rfContainmentConfirmed: false }, operatorActor),
                 (err) => err instanceof BadRequestException && /rfContainmentConfirmed/i.test(err.message),
             );
             assert.equal(svc.getState().status, 'stopped');

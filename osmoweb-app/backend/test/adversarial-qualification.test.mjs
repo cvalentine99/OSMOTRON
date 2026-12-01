@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -298,8 +299,9 @@ setInterval(() => {}, 1000);
             try {
                 assert.equal(xmass.getState().paHardwareControlImplemented, false);
                 // Even with SAFE_RX_ONLY=false and containment confirmed, PA arming fails closed (501) until GPIO writes are wired
+                const operatorActor = { sub: 'adv-op', roles: ['operator'] };
                 await assert.rejects(
-                    () => xmass.updateBoard({ rfContainmentConfirmed: true, p1: { rfEn: true } }),
+                    () => xmass.updateBoard({ rfContainmentConfirmed: true, p1: { rfEn: true } }, operatorActor),
                     (err) => err?.getStatus?.() === 501 && /not implemented/i.test(err.message),
                 );
                 assert.equal(xmass.getState().p1.rfEn, false);
@@ -430,6 +432,209 @@ setInterval(() => {}, 1000);
                 usdr.onModuleDestroy();
                 lte.onModuleDestroy();
                 sharedWaveletBusRegistry.clear();
+                sharedHardwareSafetyService.resetForTest();
+            }
+        });
+
+        it('retains teardown lock, process handles, and bus claims across LTE/uSDR/xMASS until OS exit is observed, and retries SIGKILL on subsequent E-STOP', async () => {
+            sharedHardwareSafetyService.resetForTest();
+            sharedWaveletBusRegistry.clear();
+            sharedHardwareSafetyService.setHandlerTimeoutForTest(90);
+
+            const makeStuckProc = (pid) => {
+                const emitter = new EventEmitter();
+                emitter.pid = pid;
+                emitter.exitCode = null;
+                emitter.signalCode = null;
+                emitter.signals = [];
+                emitter.kill = (sig) => {
+                    emitter.signals.push(sig);
+                    return true;
+                };
+                return emitter;
+            };
+
+            const lte = new LteService();
+            const usdr = new UsdrService(lte);
+            const xmass = new XmassService();
+            lte.setEmergencyKillDelayForTest(25);
+            usdr.setEmergencyKillDelayForTest(25);
+            xmass.setEmergencyKillDelayForTest(25);
+
+            const stuckLte = makeStuckProc(41001);
+            const stuckUsdr = makeStuckProc(41002);
+            const stuckXmass = makeStuckProc(41003);
+
+            try {
+                // Simulate active processes stuck in uninterruptible driver I/O (ignoring SIGTERM and SIGKILL)
+                lte.child = stuckLte;
+                lte.status = 'running';
+                sharedWaveletBusRegistry.claim('pci/dev/usdr0', '4G LTE srsENB');
+
+                usdr.child = stuckUsdr;
+                usdr.status = 'streaming';
+                sharedWaveletBusRegistry.claim('pci/dev/usdr1', 'Passive RX Analyzer (uSDR)');
+
+                xmass.hardwareProc = stuckXmass;
+                xmass.spectrumState.active = true;
+                sharedWaveletBusRegistry.claim('pci/dev/usdr2', 'xMASS PCIe Spectrum');
+
+                // First E-STOP: response returns after 90ms timeout, yet ALL 3 handlers MUST remain pending!
+                const afterFirst = await sharedHardwareSafetyService.triggerEmergencyStop('Driver D-state stuck E-STOP');
+                assert.equal(afterFirst.estopLatched, true);
+                assert.equal(afterFirst.estopInProgress, true, 'Teardown lock MUST stay active while processes have not exited');
+                assert.ok(afterFirst.pendingTeardownHandlers.includes('LteService'));
+                assert.ok(afterFirst.pendingTeardownHandlers.includes('UsdrService'));
+                assert.ok(afterFirst.pendingTeardownHandlers.includes('XmassService'));
+
+                // All three must have escalated SIGTERM -> SIGKILL
+                assert.deepEqual(stuckLte.signals, ['SIGTERM', 'SIGKILL']);
+                assert.deepEqual(stuckUsdr.signals, ['SIGTERM', 'SIGKILL']);
+                assert.deepEqual(stuckXmass.signals, ['SIGTERM', 'SIGKILL']);
+
+                // Handles, non-stopped statuses, and bus claims MUST remain retained
+                assert.equal(lte.child, stuckLte);
+                assert.equal(lte.getState().status, 'stopping');
+                assert.equal(sharedWaveletBusRegistry.getHolder('pci/dev/usdr0'), '4G LTE srsENB');
+
+                assert.equal(usdr.child, stuckUsdr);
+                assert.equal(usdr.getState().status, 'stopping');
+                assert.equal(sharedWaveletBusRegistry.getHolder('pci/dev/usdr1'), 'Passive RX Analyzer (uSDR)');
+
+                assert.equal(xmass.hardwareProc, stuckXmass);
+                assert.equal(xmass.getState().spectrumStream.active, true);
+                assert.equal(sharedWaveletBusRegistry.getHolder('pci/dev/usdr2'), 'xMASS PCIe Spectrum');
+
+                // Latch clear MUST still be rejected with 409 Conflict
+                assert.throws(
+                    () => sharedHardwareSafetyService.clearSafetyLatch(),
+                    (e) => e?.getStatus?.() === 409 && /LteService/i.test(e.message),
+                );
+
+                // Second E-STOP MUST retry SIGKILL immediately against the retained handles
+                await sharedHardwareSafetyService.triggerEmergencyStop('Retry E-STOP on stuck drivers');
+                assert.equal(stuckLte.signals.filter((s) => s === 'SIGKILL').length, 2, 'Retry E-STOP must re-send SIGKILL to LTE');
+                assert.equal(stuckUsdr.signals.filter((s) => s === 'SIGKILL').length, 2, 'Retry E-STOP must re-send SIGKILL to uSDR');
+                assert.equal(stuckXmass.signals.filter((s) => s === 'SIGKILL').length, 2, 'Retry E-STOP must re-send SIGKILL to xMASS');
+
+                // Now confirm OS process exit on all three -> handles, bus claims, and teardown locks finally clear
+                for (const proc of [stuckLte, stuckUsdr, stuckXmass]) {
+                    proc.signalCode = 'SIGKILL';
+                    proc.emit('exit', null, 'SIGKILL');
+                }
+                await sleep(25);
+
+                const settled = sharedHardwareSafetyService.getStatus();
+                assert.equal(settled.estopInProgress, false, 'Teardown lock must clear once all OS exits are confirmed');
+                assert.deepEqual(settled.pendingTeardownHandlers, []);
+                assert.equal(lte.getState().status, 'stopped');
+                assert.equal(usdr.getState().status, 'stopped');
+                assert.equal(xmass.getState().spectrumStream.active, false);
+                assert.equal(sharedWaveletBusRegistry.listClaims().length, 0);
+
+                const cleared = sharedHardwareSafetyService.clearSafetyLatch();
+                assert.equal(cleared.estopLatched, false);
+            } finally {
+                // Ensure stuck emitters settle if an assertion failed mid-test
+                for (const proc of [stuckLte, stuckUsdr, stuckXmass]) {
+                    if (proc.signalCode === null) {
+                        proc.signalCode = 'SIGKILL';
+                        proc.emit('exit', null, 'SIGKILL');
+                    }
+                }
+                xmass.onModuleDestroy();
+                usdr.onModuleDestroy();
+                lte.onModuleDestroy();
+                sharedWaveletBusRegistry.clear();
+                sharedHardwareSafetyService.resetForTest();
+            }
+        });
+
+        it('authorizes LTE soapy-usdr inside the serialized start operation even if config switches from loopback while discovery is in flight', async () => {
+            sharedHardwareSafetyService.resetForTest();
+            const prevRxOnly = process.env.OSMOTRON_SAFE_RX_ONLY;
+            process.env.OSMOTRON_SAFE_RX_ONLY = 'false';
+            const lte = new LteService();
+            const lteCtrl = new LteController(lte);
+            try {
+                // 1. Start in Zero-RF loopback backend
+                lte.updateConfig({ backend: 'zmq-loopback' });
+
+                // 2. Hold serializer inside an in-flight discovery operation
+                let releaseDiscover;
+                let discoverStarted;
+                const discoverStartedP = new Promise((r) => { discoverStarted = r; });
+                lte.discoverHardwareUnlocked = async () => {
+                    discoverStarted();
+                    await new Promise((r) => { releaseDiscover = r; });
+                    return lte.getState();
+                };
+                const discoverPromise = lte.discoverHardware();
+                await discoverStartedP;
+
+                // 3. Guest submits /api/v1/lte/start while backend is STILL zmq-loopback (queues behind discovery)
+                const guestStartPromise = lteCtrl.start(
+                    { user: { sub: 'guest-race', roles: ['guest'] } },
+                    { rfContainmentConfirmed: true },
+                );
+
+                // 4. While discovery is still awaiting, switch config to physical soapy-usdr
+                lte.updateConfig({ backend: 'soapy-usdr' });
+
+                // 5. Release discovery -> queued guest start MUST evaluate role against soapy-usdr and reject 403!
+                releaseDiscover?.();
+                await discoverPromise;
+                await assert.rejects(
+                    () => guestStartPromise,
+                    (e) => e?.getStatus?.() === 403 && /guest/i.test(e.message),
+                );
+                assert.equal(lte.getState().status, 'stopped');
+
+                // 6. Also verify updateConfig is blocked (409) while an operator launch is awaiting checkEpcStatus()
+                let releaseEpc;
+                let epcStarted;
+                const epcStartedP = new Promise((r) => { epcStarted = r; });
+                lte.updateConfig({ backend: 'zmq-loopback' });
+                const dir = mkdtempSync(join(tmpdir(), 'osmotron-lte-toctou-'));
+                const fakeBin = join(dir, 'srsenb');
+                writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n');
+                chmodSync(fakeBin, 0o755);
+                writeFileSync(join(dir, 'enb.conf'), '');
+                writeFileSync(join(dir, 'sib.conf'), '');
+                writeFileSync(join(dir, 'rb.conf'), '');
+                const prevSrsBin = process.env.SRS_ENB_BIN;
+                const prevSrsConf = process.env.SRS_CONFIG_DIR;
+                process.env.SRS_ENB_BIN = fakeBin;
+                process.env.SRS_CONFIG_DIR = dir;
+                try {
+                    lte.checkEpcStatus = async () => {
+                        epcStarted();
+                        await new Promise((r) => { releaseEpc = r; });
+                    };
+                    const launchP = lteCtrl.start(
+                        { user: { sub: 'guest-loopback', roles: ['guest'] } },
+                        {},
+                    );
+                    await epcStartedP;
+                    assert.throws(
+                        () => lte.updateConfig({ backend: 'soapy-usdr' }),
+                        (e) => e?.getStatus?.() === 409,
+                    );
+                    releaseEpc?.();
+                    await launchP;
+                } finally {
+                    releaseEpc?.();
+                    await lte.stop();
+                    if (prevSrsBin === undefined) delete process.env.SRS_ENB_BIN;
+                    else process.env.SRS_ENB_BIN = prevSrsBin;
+                    if (prevSrsConf === undefined) delete process.env.SRS_CONFIG_DIR;
+                    else process.env.SRS_CONFIG_DIR = prevSrsConf;
+                    rmSync(dir, { recursive: true, force: true });
+                }
+            } finally {
+                lte.onModuleDestroy();
+                if (prevRxOnly === undefined) delete process.env.OSMOTRON_SAFE_RX_ONLY;
+                else process.env.OSMOTRON_SAFE_RX_ONLY = prevRxOnly;
                 sharedHardwareSafetyService.resetForTest();
             }
         });
