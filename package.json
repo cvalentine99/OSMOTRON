@@ -38,7 +38,7 @@
         "test:ui": "vitest --ui"
     },
     "devDependencies": {
-        "@mermaid-js/mermaid-cli": "^11.16.0",
+        "@mermaid-js/mermaid-cli": "^12.2.0",
         "@vitest/coverage-v8": "^4.1.10",
         "tsc-alias": "^1.9.1",
         "tsc-esm-fix": "^3.1.2",
