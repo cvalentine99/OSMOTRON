@@ -41,7 +41,7 @@
         "@vue/cli-plugin-typescript": "^5.0.9",
         "@vue/cli-service": "^5.0.9",
         "@vue/test-utils": "^2.4.10",
-        "happy-dom": "^20.9.0",
+        "happy-dom": "^21.0.4",
         "sass": "^1.100.0",
         "vue": "^3.5.35",
         "vue-tsc": "^3.3.2"
